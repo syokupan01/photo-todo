@@ -4,7 +4,7 @@ import {
 } from './recur.js';
 
 // ---------- 定数・小道具 ----------
-const APP_VERSION = 'v9'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
+const APP_VERSION = 'v10'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
 const COLORS = ['#2f6fed', '#22a559', '#c43bd6', '#e8892b', '#e5484d', '#0fa3b1', '#8a5cf6', '#7c6f64'];
 // 印（選択肢に並ぶ順）
 const MARKS = {
@@ -120,6 +120,11 @@ const board = $('#board');
 const photoInput = $('#photo-input');
 const restoreInput = $('#restore-input');
 
+// 思わぬ失敗は画面に出す（押しても黙って何も起きない、を防ぐ）
+const showError = (err) => toast(`うまくいきませんでした（${err?.message || err?.name || err}）。もう一度試してください`);
+window.addEventListener('unhandledrejection', (e) => showError(e.reason));
+window.addEventListener('error', (e) => showError(e.error || e.message));
+
 // ---------- 起動 ----------
 async function init() {
   [state.cards, state.items, state.rules, state.history] =
@@ -132,7 +137,7 @@ async function init() {
   await checkBackupNotice();
   scheduleMidnight();
   document.addEventListener('visibilitychange', async () => {
-    if (document.visibilityState === 'visible') { await dailyUpkeep(); render(); await checkBackupNotice(); }
+    if (document.visibilityState === 'visible') { await db.check(); await dailyUpkeep(); render(); await checkBackupNotice(); }
   });
   navigator.storage?.persist?.().catch(() => {});
   setupUpdates();
@@ -228,14 +233,53 @@ async function runRules() {
   }
 }
 
-// 前の日までに完了したタスク（サブタスクごと）をボードから片付ける。履歴には残る。
-// 未完了の親の下にある完了済みサブタスクは、進み具合が分かるように残す。
+// 完了したタスクは、チェックして3秒後にボードから消す（履歴には残る。設定でオフにできる）
+const DONE_DELAY = 3000;
+const doneTimers = new Map(); // 消すのを待っているタスク
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 開いたときなどに、消し損ねた完了タスクを片付ける（3秒待ちのものは除く）
 async function tidyDone() {
   if (!prefs.autoTidy()) return 0;
-  const dayStart = dayStartMs();
-  const old = state.items.filter((i) => !i.parentId && i.done && (i.doneAt || 0) < dayStart);
+  const old = state.items.filter((i) => i.done && !doneTimers.has(i.id) && !doneTimers.has(i.parentId));
   if (old.length) await deleteItems(old);
   return old.length;
+}
+
+async function toggleDone(item) {
+  item.done = !item.done;
+  item.doneAt = item.done ? Date.now() : null;
+  await db.put('items', item);
+  if (item.done) await addHistory(item);
+  else await removeHistory(item);
+  clearTimeout(doneTimers.get(item.id));
+  doneTimers.delete(item.id);
+  render();
+  if (!item.done) return;
+  let restore = null;
+  if (prefs.autoTidy()) {
+    doneTimers.set(item.id, setTimeout(async () => {
+      if (!item.done || !state.items.includes(item)) { doneTimers.delete(item.id); return; }
+      // すっと消える見た目のあとで、ボードから消す
+      const ids = [item.id, ...state.items.filter((i) => i.parentId === item.id).map((i) => i.id)];
+      ids.forEach((id) => board.querySelector(`[data-item="${id}"]`)?.classList.add('leaving'));
+      await sleep(250);
+      doneTimers.delete(item.id);
+      if (!item.done || !state.items.includes(item)) { render(); return; }
+      restore = deletionBackup([item]);
+      await deleteItems([item]);
+      render();
+    }, DONE_DELAY));
+  }
+  toast('完了しました', async () => {
+    clearTimeout(doneTimers.get(item.id));
+    doneTimers.delete(item.id);
+    if (restore) await restore();
+    item.done = false;
+    item.doneAt = null;
+    await db.put('items', item);
+    await removeHistory(item);
+  });
 }
 
 // 日付が変わったとき・アプリを開いたときの処理
@@ -279,6 +323,7 @@ function renderFilterBar() {
 
 function render() {
   renderFilterBar();
+  if (state.arranging) { renderArrange(); return; }
   let cards = [...state.cards].sort(byOrder);
   if (state.filter) {
     // 絞り込み中はリストだけを、該当するタスクがあるものに限って表示
@@ -302,7 +347,114 @@ function render() {
   }
   board.innerHTML = cols.map((col) => `<div class="col">${col.map(cardHTML).join('')}</div>`).join('');
   board.querySelectorAll('img[data-photo]').forEach(loadThumb);
+  updateFade();
 }
+
+// ---------- カードの並べ替え（右上のボタンで「並べ替え中」にして、指で動かす） ----------
+function renderArrange() {
+  const cards = [...state.cards].sort(byOrder);
+  const kind = (c) => {
+    if (c.type === 'list') return `リスト・${childrenOf(c.id, null).length}件`;
+    return c.type === 'note' ? 'メモ' : '写真';
+  };
+  const name = (c) => (c.type === 'list' ? c.name : c.type === 'note' ? (c.title || (c.body || '').split('\n')[0] || 'メモ') : (c.caption || '写真'));
+  board.innerHTML = `<div class="arrange">
+    <div class="arrange-head"><span>指で動かして並べ替えます</span><button type="button" class="btn primary" data-arr="done">完了</button></div>
+    <ul class="arr-list">${cards.map((c) => `<li class="arr-row" data-card="${c.id}" style="--c:${esc(c.color || 'var(--sub)')}">
+      ${c.type === 'photo' ? `<img class="arr-thumb" data-photo="${c.id}" alt="">` : '<span class="dot"></span>'}
+      <span class="arr-name">${esc(name(c))}</span><small>${kind(c)}</small>
+      <span class="grip" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 8h14M5 12h14M5 16h14"/></svg></span>
+    </li>`).join('')}</ul></div>`;
+  board.querySelectorAll('img[data-photo]').forEach(loadThumb);
+  updateFade();
+}
+
+function setArranging(on) {
+  state.arranging = on;
+  document.body.classList.toggle('arranging', on);
+  const b = $('#btn-arrange');
+  b.classList.toggle('on', on);
+  b.setAttribute('aria-pressed', on);
+  window.scrollTo(0, 0);
+  render();
+}
+
+const arr = { active: false };
+board.addEventListener('pointerdown', (e) => {
+  if (!state.arranging || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  const row = e.target.closest('.arr-row');
+  if (!row) return;
+  e.preventDefault();
+  const rows = [...board.querySelectorAll('.arr-row')];
+  Object.assign(arr, {
+    active: true, row, startY: e.clientY + window.scrollY, y: e.clientY,
+    // 位置はページ全体の中での位置で持つ（自動スクロールしてもずれないように）
+    blocks: rows.map((r) => { const b = r.getBoundingClientRect(); return { r, top: b.top + window.scrollY, bottom: b.bottom + window.scrollY }; }),
+  });
+  arr.blocks.forEach((b) => { b.mid = (b.top + b.bottom) / 2; });
+  arr.line = document.createElement('li');
+  arr.line.className = 'drop-line';
+  arr.line.setAttribute('aria-hidden', 'true');
+  $('.arr-list', board).appendChild(arr.line);
+  row.classList.add('lifted');
+  document.body.classList.add('dragging');
+  navigator.vibrate?.(10);
+  moveArrange(e.clientY);
+  arr.scroller = requestAnimationFrame(autoScroll);
+});
+
+function moveArrange(clientY) {
+  arr.y = clientY;
+  const y = clientY + window.scrollY;
+  arr.row.style.transform = `translateY(${y - arr.startY}px)`;
+  const others = arr.blocks.filter((b) => b.r !== arr.row);
+  arr.index = others.filter((b) => b.mid < y).length;
+  const listTop = $('.arr-list', board).getBoundingClientRect().top + window.scrollY;
+  const edge = arr.index < others.length ? others[arr.index].top - 4 : others[others.length - 1].bottom + 4;
+  arr.line.style.top = `${edge - listTop}px`;
+}
+
+// 指が画面の上下の端に近いと、そちらへ少しずつスクロールする
+function autoScroll() {
+  if (!arr.active) return;
+  const zone = 70;
+  const h = window.visualViewport?.height || window.innerHeight;
+  const v = arr.y < zone ? -(zone - arr.y) / 6 : arr.y > h - zone ? (arr.y - (h - zone)) / 6 : 0;
+  if (v) { window.scrollBy(0, v); moveArrange(arr.y); }
+  arr.scroller = requestAnimationFrame(autoScroll);
+}
+
+async function endArrange(drop) {
+  if (!arr.active) return;
+  cancelAnimationFrame(arr.scroller);
+  arr.active = false;
+  arr.line.remove();
+  document.body.classList.remove('dragging');
+  if (!drop || arr.blocks.length < 2) { render(); return; }
+  const ids = arr.blocks.filter((b) => b.r !== arr.row).map((b) => b.r.dataset.card);
+  ids.splice(arr.index, 0, arr.row.dataset.card);
+  const changed = [];
+  ids.forEach((id, k) => {
+    const c = state.cards.find((x) => x.id === id);
+    if (c && c.order !== k) { c.order = k; changed.push(c); }
+  });
+  render();
+  for (const c of changed) await db.put('cards', c);
+}
+
+window.addEventListener('pointermove', (e) => { if (arr.active) moveArrange(e.clientY); });
+window.addEventListener('pointerup', () => endArrange(true));
+window.addEventListener('pointercancel', () => endArrange(false));
+board.addEventListener('click', (e) => { if (e.target.closest('[data-arr=done]')) setArranging(false); });
+
+// 下にまだ続きがあるときだけ、画面の下を薄くぼかす
+const fade = $('#bottom-fade');
+function updateFade() {
+  const rest = document.documentElement.scrollHeight - window.scrollY - window.innerHeight;
+  fade.classList.toggle('show', rest > 4);
+}
+window.addEventListener('scroll', updateFade, { passive: true });
+window.addEventListener('resize', updateFade);
 
 function cardHTML(c) {
   if (c.type === 'list') {
@@ -358,22 +510,7 @@ board.addEventListener('click', async (e) => {
   const card = state.cards.find((c) => c.id === btn.closest('[data-card]')?.dataset.card);
   const item = state.items.find((i) => i.id === btn.closest('[data-item]')?.dataset.item);
   switch (btn.dataset.act) {
-    case 'toggle':
-      item.done = !item.done;
-      item.doneAt = item.done ? Date.now() : null;
-      await db.put('items', item);
-      if (item.done) await addHistory(item);
-      else await removeHistory(item);
-      render();
-      if (item.done) {
-        toast('完了しました', async () => {
-          item.done = false;
-          item.doneAt = null;
-          await db.put('items', item);
-          await removeHistory(item);
-        });
-      }
-      break;
+    case 'toggle': await toggleDone(item); break;
     case 'item': taskSheet({ mode: 'item', item }); break;
     case 'add-item': taskSheet({ mode: 'new', listId: card.id }); break;
     case 'card':
@@ -469,7 +606,7 @@ window.addEventListener('pointermove', (e) => {
 window.addEventListener('pointerup', () => { if (drag.active) endDrag(); else cancelDrag(); });
 window.addEventListener('pointercancel', cancelDrag);
 // ドラッグ中は画面がスクロールしないようにする（iPhone）
-document.addEventListener('touchmove', (e) => { if (drag.active) e.preventDefault(); }, { passive: false });
+document.addEventListener('touchmove', (e) => { if (drag.active || arr.active) e.preventDefault(); }, { passive: false });
 // 長押しで出るメニューを出さない
 board.addEventListener('contextmenu', (e) => { if (drag.timer || drag.active) e.preventDefault(); });
 
@@ -479,6 +616,7 @@ $('#btn-task').addEventListener('click', () => {
 });
 $('#btn-new').addEventListener('click', () => listSheet(null));
 $('#btn-settings').addEventListener('click', settingsSheet);
+$('#btn-arrange').addEventListener('click', () => setArranging(!state.arranging));
 $('#btn-filter').addEventListener('click', filterSheet);
 $('#btn-history').addEventListener('click', historySheet);
 $('#filter-bar').addEventListener('click', (e) => {
@@ -765,8 +903,9 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
   };
   const titles = { new: '新しいタスク', item: isChild ? 'サブタスクの編集' : 'タスクの編集', rule: '繰り返しの編集' };
 
-  openSheet(titles[mode], `<form class="stack">
-      <input type="text" name="text" class="task-title" placeholder="やることを入力" value="${esc(init.text)}" enterkeyhint="done" autocomplete="off">
+  openSheet(titles[mode], `<form class="stack task-form">
+      <div class="title-row"><span class="title-check" aria-hidden="true"></span>
+        <input type="text" name="text" class="task-title" placeholder="やることを入力" value="${esc(init.text)}" enterkeyhint="done" autocomplete="off"></div>
       ${isChild ? '' : `<div class="subs" data-role="subs">${init.subs.map(subRowHTML).join('')}</div>
         <button type="button" class="add-sub" data-a="add-sub">${SUB_ICON}サブタスクを追加</button>`}
       <div class="opt-bar">
@@ -1333,7 +1472,7 @@ function settingsSheet() {
       <button class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
       <p class="section-title">完了したタスク</p>
       <button type="button" class="switch-row" data-a="tidy" aria-pressed="${prefs.autoTidy()}">
-        <span>翌日になったらボードから片付ける<small>片付けたタスクも「完了の履歴」には残ります</small></span><i class="switch"></i>
+        <span>チェックして3秒後にボードから消す<small>消えたタスクも「完了の履歴」には残ります。オフにすると、リストの「完了した項目を消す」まで残ります</small></span><i class="switch"></i>
       </button>
       <p class="section-title">バックアップ</p>
       <p class="hint">データはこのiPhoneの中だけに保存されています。機種変更や万一に備えて、ときどき書き出してください（ファイルアプリに保存できます）。</p>
@@ -1380,7 +1519,7 @@ function settingsSheet() {
         const on = !prefs.autoTidy();
         prefs.setAutoTidy(on);
         e.target.closest('button').setAttribute('aria-pressed', on);
-        if (on) toast('次に開いたとき、前の日までに完了したタスクを片付けます');
+        if (on) toast('完了したタスクは、チェックして3秒後に消えます');
       }
       if (a === 'export') exportBackup(e.target.closest('button'));
       if (a === 'import') { restoreInput.value = ''; restoreInput.click(); }

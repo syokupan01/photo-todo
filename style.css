@@ -59,7 +59,7 @@ button { font: inherit; color: inherit; }
   backdrop-filter: saturate(180%) blur(16px);
 }
 .top-left { display: flex; gap: 6px; }
-#btn-settings { justify-self: end; }
+.top-right { display: flex; gap: 6px; justify-self: end; }
 .topbar h1 { font-size: 18px; margin: 0; letter-spacing: .02em; text-align: center; }
 .round-btn {
   width: 38px; height: 38px; border-radius: 50%;
@@ -487,3 +487,43 @@ body.kb-open .sheet {
 .rule-list button { display: flex; align-items: center; gap: 8px; }
 .rule-list button > span { flex: 1; min-width: 0; }
 .rule-list .chev { color: var(--sub); font-size: 18px; line-height: 1; font-weight: 400; }
+
+/* タスク画面：タイトルの左の丸（ボードのチェック欄と同じ形）、短い「追加」ボタン */
+.title-row { display: flex; align-items: center; gap: 10px; padding-left: 2px; }
+.title-row .task-title { flex: 1; min-width: 0; }
+.title-check { width: 20px; height: 20px; border-radius: 50%; border: 1.8px solid var(--sub); flex: none; }
+.task-form { gap: 10px; }
+.task-form .btn.primary { padding: 7px 12px; font-size: 14px; border-radius: 10px; }
+.task-form .hint:empty { display: none; }
+
+/* 完了して消えるときの見た目 */
+.item.leaving { opacity: 0; transition: opacity .25s; }
+
+/* カードの並べ替え中 */
+body.arranging .fab, body.arranging .filter-bar, body.arranging .notice { display: none; }
+.board:has(.arrange) { display: block; }
+.arrange { max-width: 560px; margin: 0 auto; }
+.arrange-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px 10px; color: var(--sub); }
+.arrange-head .btn { padding: 7px 16px; }
+.arr-list { list-style: none; margin: 0; padding: 0 0 24px; display: flex; flex-direction: column; gap: 8px; position: relative; }
+.arr-row {
+  display: flex; align-items: center; gap: 10px; padding: 12px 12px 12px 14px;
+  background: var(--card); border-radius: 14px; box-shadow: var(--shadow);
+  touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: grab;
+}
+.arr-row .arr-name { flex: 1; min-width: 0; font-weight: 700; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arr-row small { color: var(--sub); font-size: 11px; flex: none; }
+.arr-row .grip { color: var(--sub); display: grid; flex: none; }
+.arr-thumb { width: 26px; height: 26px; border-radius: 6px; object-fit: cover; flex: none; background: var(--field); }
+.arr-row.lifted { position: relative; z-index: 2; box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }
+.arr-list .drop-line { position: absolute; left: 8px; right: 8px; margin-top: -1px; }
+
+/* 下にまだ続きがあることを示す、画面下の薄いぼかし（＋ボタンには届かない高さ） */
+.bottom-fade {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 4; pointer-events: none;
+  height: calc((18px + env(safe-area-inset-bottom)) / 2);
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg));
+  opacity: 0; transition: opacity .2s;
+}
+.bottom-fade.show { opacity: 1; }
+body.locked > .bottom-fade { display: none; }
