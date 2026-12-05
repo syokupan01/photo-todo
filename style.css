@@ -334,7 +334,10 @@ input[type=number] {
 .opt svg { flex: none; width: 15px; height: 15px; }
 .opt .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .opt.on, .opt:has(.dot) { color: var(--text); }
-.opt[data-a=repeat].on { color: var(--accent); font-weight: 600; }
+.opt[data-a=repeat].on, .opt-date.on { color: var(--accent); font-weight: 600; }
+/* 日付ボタン：見えない日付入力を重ねて、押すとそのまま日付を選ぶ画面が出る */
+.opt-date { position: relative; }
+.opt-date input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; padding: 0; border: 0; cursor: pointer; }
 .mark-none { color: var(--sub); }
 .pick-list { display: inline-flex; align-items: center; gap: 8px; }
 

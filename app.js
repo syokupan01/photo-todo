@@ -4,7 +4,7 @@ import {
 } from './recur.js';
 
 // ---------- 定数・小道具 ----------
-const APP_VERSION = 'v12'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
+const APP_VERSION = 'v13'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
 const COLORS = ['#2f6fed', '#22a559', '#c43bd6', '#e8892b', '#e5484d', '#0fa3b1', '#8a5cf6', '#7c6f64'];
 // 印（選択肢に並ぶ順）
 const MARKS = {
@@ -28,6 +28,7 @@ const iconLine = (icon, label) => `<span class="icon-line"><span class="ico">${i
 const LEGACY_MARKS = { star: 'important', bolt: 'now', dot: 'next' }; // 旧版の印を読み替える
 const markKey = (m) => (m && (MARKS[m] ? m : LEGACY_MARKS[m])) || null;
 
+const DATE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="15.5" rx="2.5"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>';
 const REPEAT_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>';
 const SUB_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M8 12l3 3 5-6"/></svg>';
 
@@ -227,6 +228,7 @@ async function runRules() {
     if (!lists.has(rule.listId)) continue;
     const it = await createItem({ listId: rule.listId, text: rule.text, mark: rule.mark, extra: { ruleId: rule.id, dueDate: due } });
     for (const s of rule.subs || []) await createItem({ listId: rule.listId, parentId: it.id, text: s, extra: { ruleId: rule.id } });
+    if (rule.sched?.freq === 'once') await deleteRule(rule);
   }
   for (const r of state.rules) {
     if (!r.lastChecked || r.lastChecked < t) { r.lastChecked = t; await db.put('rules', r); }
@@ -929,7 +931,9 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
       : mode === 'item' && !isChild ? childrenOf(item.listId, item.id) : [],
     sched: curRule?.sched || null,
   };
-  const titles = { new: '新しいタスク', item: isChild ? 'サブタスクの編集' : 'タスクの編集', rule: '繰り返しの編集' };
+  // 日付を決めて、その日にリストへ追加する（新しいタスクと、設定からの予定の編集のとき）
+  const canDate = mode === 'new' || (mode === 'rule' && rule.sched?.freq === 'once');
+  const titles = { new: '新しいタスク', item: isChild ? 'サブタスクの編集' : 'タスクの編集', rule: canDate ? '予定の編集' : '繰り返しの編集' };
 
   openSheet(titles[mode], `<form class="stack task-form">
       <div class="title-row"><span class="title-check" aria-hidden="true"></span>
@@ -939,6 +943,8 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
       <div class="opt-bar">
         ${isChild ? '' : `<button type="button" class="opt" data-a="pick-list" aria-label="リストを選ぶ"><span class="dot" data-role="list-dot"></span><span class="lbl" data-role="list-label"></span></button>
         <button type="button" class="opt" data-a="repeat" aria-label="繰り返しを設定">${REPEAT_ICON}<span class="lbl" data-role="repeat-label"></span></button>`}
+        ${canDate ? `<label class="opt opt-date" aria-label="リストに追加する日を選ぶ">${DATE_ICON}<span class="lbl" data-role="date-label"></span>
+          <input type="date" data-role="date" min="${today()}"></label>` : ''}
         <button type="button" class="opt" data-a="pick-mark" aria-label="印を選ぶ"><span data-role="mark-sym"></span><span class="lbl" data-role="mark-label"></span></button>
       </div>
       <input type="hidden" name="mark" value="${markKey(init.mark) || ''}">
@@ -947,7 +953,7 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
         <p class="hint" data-role="repeat-hint"></p>`}
       <button class="btn primary">${mode === 'new' ? '追加' : '保存'}</button>
       ${mode === 'item' ? moveButtons('↑ 上へ', '↓ 下へ') : ''}
-      ${mode === 'new' ? '' : `<button type="button" class="btn danger" data-a="del">${mode === 'rule' ? 'この繰り返しを削除' : '削除'}</button>`}
+      ${mode === 'new' ? '' : `<button type="button" class="btn danger" data-a="del">${mode === 'rule' ? (canDate ? 'この予定を削除' : 'この繰り返しを削除') : '削除'}</button>`}
     </form>`, (body, ctx) => {
     const f = $('form', body);
     const subs = $('[data-role=subs]', body);
@@ -972,10 +978,20 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
     const drawRepeat = () => {
       if (!f.sched) return;
       const sc = getSched();
-      $('[data-role=repeat-label]', body).textContent = sc ? describeSched(sc) : '繰り返し';
-      $('[data-a=repeat]', body).classList.toggle('on', !!sc);
+      const once = sc?.freq === 'once';
+      const rep = sc && !once ? sc : null;
+      $('[data-role=repeat-label]', body).textContent = rep ? describeSched(rep) : '繰り返し';
+      $('[data-a=repeat]', body).classList.toggle('on', !!rep);
+      const dateIn = $('[data-role=date]', body);
+      if (dateIn) {
+        dateIn.value = once ? sc.start : '';
+        $('[data-role=date-label]', body).textContent = once ? fmtMD(sc.start) : '日付';
+        dateIn.closest('.opt').classList.toggle('on', once);
+      }
       let hint = '';
-      if (sc) {
+      if (once) {
+        hint = sc.start <= today() ? '今日のリストにすぐ追加されます' : `${fmtFull(sc.start)} にリストへ追加されます（それまでは一覧に出ません）`;
+      } else if (sc) {
         const from = mode === 'item' ? addDays(today(), 1) : today();
         const n = nextOccurrence(sc, from < sc.start ? sc.start : from);
         hint = n ? `${mode === 'item' ? '次回' : '最初に追加される日'}：${fmtFull(n)}` : 'この先、追加される日はありません';
@@ -983,6 +999,12 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
       $('[data-role=repeat-hint]', body).textContent = hint;
     };
     drawRepeat();
+    $('[data-role=date]', body)?.addEventListener('change', (e) => {
+      const v = e.target.value;
+      if (v && v >= today()) f.sched.value = JSON.stringify({ freq: 'once', interval: 1, start: v });
+      else if (getSched()?.freq === 'once') f.sched.value = ''; // 日付を消した
+      drawRepeat();
+    });
 
     const addSub = (after) => {
       const tmp = document.createElement('div');
@@ -1011,7 +1033,13 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
       if (a === 'add-sub') addSub(null);
       if (a === 'rm-sub') e.target.closest('.subrow').remove();
       if (a === 'repeat') {
-        repeatSheet(getSched(), (sc) => { f.sched.value = sc ? JSON.stringify(sc) : ''; drawRepeat(); });
+        const cur = getSched();
+        const wasOnce = cur?.freq === 'once';
+        repeatSheet(wasOnce ? null : cur, (sc) => {
+          if (!sc && wasOnce) return; // 「繰り返さない」なら、決めてある日付はそのまま
+          f.sched.value = sc ? JSON.stringify(sc) : '';
+          drawRepeat();
+        });
       }
       if (a === 'pick-list') {
         pickSheet('リスト', lists.map((l) => [l.id, `<span class="pick-list" style="--c:${esc(l.color)}"><span class="dot"></span>${esc(l.name)}</span>`]),
@@ -1026,7 +1054,7 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
 
     async function onDelete() {
       if (mode === 'rule') {
-        if (!(await confirmDanger('この繰り返しを削除しますか？\n（すでに追加された項目は残ります）'))) return;
+        if (!(await confirmDanger(canDate ? 'この予定を削除しますか？\n（このタスクはリストに追加されません）' : 'この繰り返しを削除しますか？\n（すでに追加された項目は残ります）'))) return;
         await deleteRule(rule);
       } else if (curRule) {
         const k = await ask(`「${item.text}」を削除します。\n繰り返し（${describeSched(curRule.sched)}）はどうしますか？`, [
@@ -1070,7 +1098,7 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
           const r = { id: uid(), createdAt: Date.now(), ...template, sched, lastChecked: addDays(today(), -1) };
           await saveRule(r);
           await runRules();
-          if (!state.items.some((i) => i.ruleId === r.id)) {
+          if (state.rules.includes(r) && !state.items.some((i) => i.ruleId === r.id)) {
             const n = nextOccurrence(sched, today());
             toast(n ? `${fmtMD(n)} にリストへ追加されます` : '繰り返しを保存しました');
           }
@@ -1080,7 +1108,8 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
         }
       } else if (mode === 'rule') {
         if (!sched) {
-          if (!(await confirmDanger('繰り返しをやめますか？\n（この設定は削除され、すでに追加された項目は残ります）', 'やめる'))) return;
+          const msg = rule.sched?.freq === 'once' ? '予定を取り消しますか？\n（このタスクはリストに追加されません）' : '繰り返しをやめますか？\n（この設定は削除され、すでに追加された項目は残ります）';
+          if (!(await confirmDanger(msg, rule.sched?.freq === 'once' ? '取り消す' : 'やめる'))) return;
           await deleteRule(rule);
         } else {
           const changed = !sameSched(rule.sched, sched) || rule.sched.start !== sched.start;
@@ -1495,6 +1524,8 @@ function settingsSheet() {
       <div class="seg seg-fill" data-role="dayhour">${[[0, '0時'], [4, '4時']]
         .map(([h, l]) => `<button type="button" data-hour="${h}" class="${prefs.dayStartHour() === h ? 'on' : ''}">${l}</button>`).join('')}</div>
       <p class="hint">4時にすると、深夜0〜4時はまだ前の日として扱います（繰り返しの追加、完了したタスクの片付け、履歴の「今日」）。</p>
+      <p class="section-title">予定（日付を決めたタスク・タップで編集）</p>
+      <ul class="rule-list" data-role="plans"></ul>
       <p class="section-title">繰り返し（タップで編集）</p>
       <ul class="rule-list" data-role="rules"></ul>
       <button type="button" class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
@@ -1511,8 +1542,14 @@ function settingsSheet() {
       <p class="hint version">アプリの版：${APP_VERSION}</p>
     </div>`, (body) => {
     const drawRules = () => {
+      const isPlan = (r) => r.sched?.freq === 'once';
+      const plans = state.rules.filter(isPlan).sort((a, b) => (a.sched.start < b.sched.start ? -1 : 1));
+      $('[data-role=plans]', body).innerHTML = plans.length ? plans.map((r) => {
+        const list = state.cards.find((c) => c.id === r.listId);
+        return `<li><button type="button" data-rule="${r.id}"><span>${esc(r.text)}<small>${esc(fmtFull(r.sched.start))} に「${esc(list?.name || '（リストなし）')}」へ追加</small></span><b class="chev">›</b></button></li>`;
+      }).join('') : '<li class="hint">まだありません。新しいタスクの「日付」から設定できます。</li>';
       const ul = $('[data-role=rules]', body);
-      const rules = [...state.rules].sort((a, b) => a.createdAt - b.createdAt);
+      const rules = state.rules.filter((r) => !isPlan(r)).sort((a, b) => a.createdAt - b.createdAt);
       ul.innerHTML = rules.length ? rules.map((r) => {
         const list = state.cards.find((c) => c.id === r.listId);
         // 1件の表示でつまずいても、ほかの行やボタンが動くようにする
