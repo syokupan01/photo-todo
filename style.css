@@ -25,14 +25,14 @@
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 [hidden] { display: none !important; }
-html, body { margin: 0; }
+html, body { margin: 0; overscroll-behavior-y: none; }
+html { background: var(--bg); }
 body {
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif;
   font-size: 12px;
   line-height: 1.4;
-  min-height: 100vh;
   padding-bottom: calc(96px + env(safe-area-inset-bottom));
 }
 body.locked { overflow: hidden; }
@@ -121,8 +121,8 @@ button { font: inherit; color: inherit; }
 }
 .item.done .text { color: var(--sub); text-decoration: line-through; }
 .meta { display: flex; gap: 3px; align-items: center; font-size: 11px; color: var(--sub); padding-top: 1px; white-space: nowrap; }
-.mark-now { color: #e5484d; font-size: 9px; }
-.mark-next { color: #2f6fed; font-size: 9px; }
+.mark-now { color: #e5484d; }
+.mark-next { color: #2f6fed; }
 .mark-important { color: #f5a524; }
 .mark-someday { color: #8e8e93; }
 .rep { display: inline-flex; align-items: center; gap: 1px; }
@@ -147,13 +147,14 @@ button { font: inherit; color: inherit; }
 
 /* シート（下から出る画面） */
 .overlay {
-  position: fixed; inset: 0; z-index: 20;
+  position: fixed; left: 0; right: 0; z-index: 20;
+  top: var(--vv-top, 0px); height: var(--vv-h, 100%);
   background: rgba(0, 0, 0, .35);
   display: flex; align-items: flex-end; justify-content: center;
   animation: fade .15s ease-out;
 }
 .sheet {
-  width: 100%; max-width: 560px; max-height: 90vh; overflow-y: auto; overscroll-behavior: contain;
+  width: 100%; max-width: 560px; max-height: 92%; overflow-y: auto; overscroll-behavior: contain;
   background: var(--card); border-radius: 20px 20px 0 0;
   padding: 0 16px calc(20px + env(safe-area-inset-bottom));
   animation: up .2s ease-out;
@@ -401,3 +402,37 @@ input[type=number] {
   background: var(--accent); pointer-events: none;
 }
 body.dragging, body.dragging * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
+
+/* 印の絵（4つとも同じ大きさ） */
+.mi { display: inline-block; flex: none; vertical-align: -1px; }
+.meta .mark { display: inline-flex; }
+.done-list .t .mi { vertical-align: -1px; }
+.filter-chip .mi { margin-right: -2px; }
+/* 一覧の1行：アイコンの列＋文字（左揃え） */
+.icon-line { display: flex; align-items: center; gap: 10px; text-align: left; }
+.icon-line .ico { width: 18px; display: flex; justify-content: center; align-items: center; flex: none; color: var(--sub); }
+
+/* キーボードが出ると iPhone は画面全体を上にずらす（--vv-top の分）。
+   入力画面を開いている間は、後ろの一覧を同じだけ下げて、動いていないように見せる */
+body.locked > .topbar, body.locked > .filter-bar, body.locked > .notice,
+body.locked > .board, body.locked > .fab {
+  transform: translateY(var(--vv-top, 0px));
+}
+
+/* 押している間は色を濃くする（押したことが分かるように） */
+.btn, .round-btn, .icon-btn, .opt, .seg button, .radio-list button, .switch-row,
+.rule-list button, .repeat-btn, .add-sub, .theme, .notice button, .filter-chip, .toast .undo {
+  transition: filter .08s, background-color .08s;
+}
+.btn:active, .round-btn:active, .opt:active, .seg button:active, .switch-row:active,
+.rule-list button:active, .repeat-btn:active, .notice button:active, .filter-chip:active, .toast .undo:active {
+  filter: brightness(.86);
+}
+.radio-list button:active { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.btn.danger:active, .add-sub:active { filter: none; opacity: .6; }
+.theme:active i { filter: brightness(.86); }
+@media (prefers-color-scheme: dark) {
+  .btn:active, .round-btn:active, .opt:active, .seg button:active, .switch-row:active,
+  .rule-list button:active, .repeat-btn:active { filter: brightness(1.35); }
+}
+.btn:disabled { filter: none; }

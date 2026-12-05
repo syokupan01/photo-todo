@@ -12,6 +12,18 @@ const MARKS = {
   important: { sym: '★', label: 'Important' },
   next: { sym: '▶', label: 'Next' },
 };
+// 印の絵。sym（☁●★▶）は文字だけの場所用、表示には markIcon() を使う
+const MARK_PATHS = {
+  someday: '<path d="M7.5 18.5h9.25a4.25 4.25 0 0 0 .55-8.46A5.75 5.75 0 0 0 6.3 9.4 4.6 4.6 0 0 0 7.5 18.5Z"/>',
+  now: '<circle cx="12" cy="12" r="6.5"/>',
+  important: '<path d="M12 2.8l2.85 5.9 6.45.85-4.72 4.48 1.2 6.42L12 17.35l-5.78 3.1 1.2-6.42L2.7 9.55l6.45-.85z"/>',
+  next: '<path d="M7.5 4.6v14.8L19.3 12z"/>',
+};
+const markIcon = (k, size = 12) => (k && MARK_PATHS[k]
+  ? `<svg class="mi mark-${k}" viewBox="0 0 24 24" width="${size}" height="${size}" fill="currentColor" aria-hidden="true">${MARK_PATHS[k]}</svg>`
+  : `<svg class="mi mark-none" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">${MARK_PATHS.important}</svg>`);
+// 一覧の1行：アイコンを決まった幅の中で中央に、その右に文字を左揃え
+const iconLine = (icon, label) => `<span class="icon-line"><span class="ico">${icon}</span><span>${label}</span></span>`;
 const LEGACY_MARKS = { star: 'important', bolt: 'now', dot: 'next' }; // 旧版の印を読み替える
 const markKey = (m) => (m && (MARKS[m] ? m : LEGACY_MARKS[m])) || null;
 
@@ -71,6 +83,26 @@ const lastList = {
   get() { try { return localStorage.getItem('lastList'); } catch { return null; } },
   set(id) { try { localStorage.setItem('lastList', id); } catch { /* 保存できなくても動作に影響なし */ } },
 };
+
+// iPhoneでキーボードが出ると「見えている範囲」が狭くなる。下から出る画面をその範囲に合わせ、
+// 入力欄がキーボードに隠れないようにする（2回目以降に開いたときも毎回合わせる）
+const vv = window.visualViewport;
+function fitViewport() {
+  if (!vv) return;
+  document.documentElement.style.setProperty('--vv-h', `${vv.height}px`);
+  document.documentElement.style.setProperty('--vv-top', `${vv.offsetTop}px`);
+}
+// iPhoneのSafariは、これがないと「押している間」の見た目（:active）を出さない
+document.addEventListener('touchstart', () => {}, { passive: true });
+
+vv?.addEventListener('resize', fitViewport);
+vv?.addEventListener('scroll', fitViewport);
+fitViewport();
+
+// 日本語入力の「変換の確定」で押したEnterか（このときはタスクを登録しない）
+let compositionEndAt = 0;
+document.addEventListener('compositionend', () => { compositionEndAt = Date.now(); }, true);
+const isImeEnter = (e) => e.isComposing || e.keyCode === 229 || Date.now() - compositionEndAt < 80;
 
 const board = $('#board');
 const photoInput = $('#photo-input');
@@ -205,7 +237,7 @@ function renderFilterBar() {
   $('#btn-filter').classList.toggle('on', !!f);
   bar.hidden = !f;
   bar.innerHTML = f
-    ? `<button class="filter-chip" data-act="clear-filter" aria-label="絞り込みを解除"><span class="mark-${state.filter}">${f.sym}</span>${f.label}のみ<span class="x">✕</span></button>`
+    ? `<button class="filter-chip" data-act="clear-filter" aria-label="絞り込みを解除">${markIcon(state.filter, 13)}${f.label}<span class="x">✕</span></button>`
     : '';
 }
 
@@ -262,7 +294,7 @@ function cardHTML(c) {
 function itemHTML(it, sub) {
   const mk = markKey(it.mark);
   const meta = [
-    mk ? `<span class="mark-${mk}" title="${MARKS[mk].label}" aria-label="${MARKS[mk].label}">${MARKS[mk].sym}</span>` : '',
+    mk ? `<span class="mark" title="${MARKS[mk].label}" role="img" aria-label="${MARKS[mk].label}">${markIcon(mk, 11)}</span>` : '',
     !sub && ruleOf(it) ? `<span class="rep" title="繰り返し">↻${it.dueDate ? fmtMD(it.dueDate) : ''}</span>` : '',
   ].join('');
   return `<li class="item${it.done ? ' done' : ''}${sub ? ' sub' : ''}" data-item="${it.id}">
@@ -529,7 +561,7 @@ function pickSheet(title, options, current, onPick) {
     });
   });
 }
-const markOptions = () => [['', 'なし'], ...Object.entries(MARKS).map(([k, v]) => [k, `<span><span class="mark-${k}">${v.sym}</span> ${v.label}</span>`])];
+const markOptions = () => [['', iconLine(markIcon(null, 15), 'なし')], ...Object.entries(MARKS).map(([k, v]) => [k, iconLine(markIcon(k, 15), v.label)])];
 
 function colorPicker(current) {
   return `<div class="field"><span>色</span><div class="swatches" data-role="color">
@@ -716,7 +748,7 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
     // 横並びボタンの表示（今の設定を短く出す）
     const drawMark = () => {
       const k = f.mark.value;
-      $('[data-role=mark-sym]', body).innerHTML = k ? `<span class="mark-${k}">${MARKS[k].sym}</span>` : '<span class="mark-none">☆</span>';
+      $('[data-role=mark-sym]', body).innerHTML = markIcon(k || null, 13);
       $('[data-role=mark-label]', body).textContent = k ? MARKS[k].label : '印';
       $('[data-a=pick-mark]', body).classList.toggle('on', !!k);
     };
@@ -753,10 +785,16 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
     };
 
     body.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || isImeEnter(e)) return; // 変換の確定は何もしない
       // サブタスク欄で改行（次へ）を押すと、下に新しいサブタスク欄を作る
-      if (e.key === 'Enter' && e.target.name === 'sub' && !e.isComposing) {
+      if (e.target.name === 'sub') {
         e.preventDefault();
         addSub(e.target.closest('.subrow'));
+      }
+      // 「やることを入力」で改行（確定）を押すと、そのまま登録（保存）する
+      if (e.target.name === 'text') {
+        e.preventDefault();
+        if (f.requestSubmit) f.requestSubmit(); else $('.btn.primary', f).click();
       }
     });
 
@@ -1151,7 +1189,8 @@ function photoSheet(card) {
 
 // ---------- 絞り込み ----------
 function filterSheet() {
-  const opts = [['', 'すべて表示'], ...Object.entries(MARKS).map(([k, v]) => [k, `<span><span class="mark-${k}">${v.sym}</span> ${v.label} のみ</span>`])];
+  const ALL_ICON = '<svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>';
+  const opts = [['', iconLine(ALL_ICON, 'すべて表示')], ...Object.entries(MARKS).map(([k, v]) => [k, iconLine(markIcon(k, 15), v.label)])];
   openSheet('印で絞り込み', `<div class="radio-list" data-role="filter">${opts
     .map(([k, l]) => `<button type="button" data-filter="${k}" class="${(state.filter || '') === k ? 'on' : ''}">${l}</button>`).join('')}</div>`,
   (body, ctx) => {
@@ -1198,7 +1237,7 @@ function historySheet() {
   const doneHTML = [...groups].map(([d, list]) => `<p class="done-day">${d === today() ? '今日' : fmtFull(d)}</p>
     <ul class="done-list">${list.map((h) => {
       const card = state.cards.find((c) => c.id === h.listId);
-      const mk = h.mark && MARKS[h.mark] ? `<span class="mark-${h.mark}">${MARKS[h.mark].sym}</span> ` : '';
+      const mk = h.mark && MARKS[h.mark] ? `${markIcon(h.mark, 11)} ` : '';
       return `<li style="--c:${esc(card?.color || h.color || 'var(--sub)')}"><span class="dot"></span>
         <span class="t">${mk}${esc(h.text)}<small>${esc(card?.name || h.listName)}${h.sub ? '・サブ' : ''}</small></span>
         <span class="when">${time(h.doneAt)}</span></li>`;
@@ -1340,6 +1379,7 @@ async function exportBackup(button) {
     // 共有（保存）はタップ直後でないと動かないため、作成後にもう一度押してもらう
     button.disabled = false;
     button.textContent = `「${name}」を保存する`;
+    button.classList.add('primary'); // 次に押すボタンだと分かるよう、色を変える
     button.dataset.a = '';
     button.onclick = async () => {
       if (navigator.canShare?.({ files: [file] })) {
