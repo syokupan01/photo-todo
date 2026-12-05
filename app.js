@@ -4,7 +4,7 @@ import {
 } from './recur.js';
 
 // ---------- 定数・小道具 ----------
-const APP_VERSION = 'v11'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
+const APP_VERSION = 'v12'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
 const COLORS = ['#2f6fed', '#22a559', '#c43bd6', '#e8892b', '#e5484d', '#0fa3b1', '#8a5cf6', '#7c6f64'];
 // 印（選択肢に並ぶ順）
 const MARKS = {
@@ -633,6 +633,7 @@ function ask(message, buttons) {
       <div class="alert-btns">${buttons.map((b) => `<button class="btn ${b.style || ''}" data-k="${b.key}">${esc(b.label)}</button>`).join('')}</div>
     </div>`;
     document.body.appendChild(ov);
+    bindTap(ov);
     ov.addEventListener('click', (e) => {
       const k = e.target.closest('[data-k]')?.dataset.k;
       if (k || e.target === ov) { ov.remove(); resolve(k || null); }
@@ -685,6 +686,32 @@ const snapshot = (root) => [...root.querySelectorAll('[name]')]
   .filter((el) => el.type !== 'file' && String(el.value).trim() !== '')
   .map((el) => `${el.name}=${el.value}`).join('\n');
 
+// iPhoneでは、スクロールする画面の下のほうのボタンが「押した見た目になるのに反応しない」ことがある
+// （設定のバックアップ・繰り返しの一覧で発生）。指を離したとき、指が触れていたボタンを直接押したことにし、
+// そのあとに届く本来の「押した」合図は無視する（二重に動かないように）。
+let swallowClicksUntil = 0;
+document.addEventListener('click', (e) => {
+  if (e.isTrusted && Date.now() < swallowClicksUntil) { e.preventDefault(); e.stopPropagation(); }
+}, true);
+function bindTap(root) {
+  let down = null;
+  root.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') { down = null; return; }
+    const b = e.target.closest('button');
+    down = b && !b.disabled ? { b, x: e.clientX, y: e.clientY, t: Date.now() } : null;
+  });
+  root.addEventListener('pointercancel', () => { down = null; }); // スクロールになったときなど
+  root.addEventListener('pointerup', (e) => {
+    const d = down;
+    down = null;
+    if (!d || e.pointerType !== 'touch') return;
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 12 || Date.now() - d.t > 1000) return;
+    if (!d.b.isConnected || d.b.disabled) return;
+    swallowClicksUntil = Date.now() + 500;
+    d.b.click();
+  });
+}
+
 // page: true なら、下から出る画面ではなく、横から出る全画面（設定など）
 function openSheet(title, html, setup, { page = false } = {}) {
   const ov = document.createElement('div');
@@ -698,6 +725,7 @@ function openSheet(title, html, setup, { page = false } = {}) {
     <div class="sheet-body">${html}</div></div>`;
   document.body.appendChild(ov);
   document.body.classList.add('locked');
+  bindTap(ov);
   const body = $('.sheet-body', ov);
   let initial = '';
   const ctx = {
