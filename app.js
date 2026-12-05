@@ -4,7 +4,7 @@ import {
 } from './recur.js';
 
 // ---------- 定数・小道具 ----------
-const APP_VERSION = 'v10'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
+const APP_VERSION = 'v11'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
 const COLORS = ['#2f6fed', '#22a559', '#c43bd6', '#e8892b', '#e5484d', '#0fa3b1', '#8a5cf6', '#7c6f64'];
 // 印（選択肢に並ぶ順）
 const MARKS = {
@@ -1469,7 +1469,7 @@ function settingsSheet() {
       <p class="hint">4時にすると、深夜0〜4時はまだ前の日として扱います（繰り返しの追加、完了したタスクの片付け、履歴の「今日」）。</p>
       <p class="section-title">繰り返し（タップで編集）</p>
       <ul class="rule-list" data-role="rules"></ul>
-      <button class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
+      <button type="button" class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
       <p class="section-title">完了したタスク</p>
       <button type="button" class="switch-row" data-a="tidy" aria-pressed="${prefs.autoTidy()}">
         <span>チェックして3秒後にボードから消す<small>消えたタスクも「完了の履歴」には残ります。オフにすると、リストの「完了した項目を消す」まで残ります</small></span><i class="switch"></i>
@@ -1477,8 +1477,8 @@ function settingsSheet() {
       <p class="section-title">バックアップ</p>
       <p class="hint">データはこのiPhoneの中だけに保存されています。機種変更や万一に備えて、ときどき書き出してください（ファイルアプリに保存できます）。</p>
       <p class="hint" data-role="last-backup"></p>
-      <button class="btn" data-a="export">バックアップを作成</button>
-      <button class="btn" data-a="import">バックアップから復元</button>
+      <button type="button" class="btn" data-a="export">バックアップを作成</button>
+      <button type="button" class="btn" data-a="import">バックアップから復元</button>
       <p class="hint" data-role="usage"></p>
       <p class="hint version">アプリの版：${APP_VERSION}</p>
     </div>`, (body) => {
@@ -1487,11 +1487,15 @@ function settingsSheet() {
       const rules = [...state.rules].sort((a, b) => a.createdAt - b.createdAt);
       ul.innerHTML = rules.length ? rules.map((r) => {
         const list = state.cards.find((c) => c.id === r.listId);
-        const next = nextOccurrence(r.sched, addDays(today(), 1));
-        return `<li><button data-rule="${r.id}"><span>${esc(r.text)}<small>${esc(describeSched(r.sched))} → ${esc(list?.name || '（リストなし）')}${next ? `・次回 ${fmtMD(next)}` : '・終了'}</small></span><b class="chev">›</b></button></li>`;
+        // 1件の表示でつまずいても、ほかの行やボタンが動くようにする
+        let info;
+        try {
+          const next = nextOccurrence(r.sched, addDays(today(), 1));
+          info = `${describeSched(r.sched)} → ${list?.name || '（リストなし）'}${next ? `・次回 ${fmtMD(next)}` : '・終了'}`;
+        } catch { info = '（設定を読み取れません。タップして直すか削除してください）'; }
+        return `<li><button type="button" data-rule="${r.id}"><span>${esc(r.text)}<small>${esc(info)}</small></span><b class="chev">›</b></button></li>`;
       }).join('') : '<li class="hint">まだありません。タスクの「繰り返し」から設定できます。</li>';
     };
-    drawRules();
     body.addEventListener('click', (e) => {
       const hb = e.target.closest('[data-hour]');
       if (hb) {
@@ -1524,6 +1528,7 @@ function settingsSheet() {
       if (a === 'export') exportBackup(e.target.closest('button'));
       if (a === 'import') { restoreInput.value = ''; restoreInput.click(); }
     });
+    try { drawRules(); } catch (err) { showError(err); }
     lastBackupAt().then((at) => { $('[data-role=last-backup]', body).textContent = lastBackupText(at); });
     navigator.storage?.estimate?.().then(({ usage }) => {
       if (usage != null) $('[data-role=usage]', body).textContent = `使用中の保存容量：約 ${(usage / 1024 / 1024).toFixed(1)} MB`;

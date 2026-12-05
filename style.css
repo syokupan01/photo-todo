@@ -518,11 +518,12 @@ body.arranging .fab, body.arranging .filter-bar, body.arranging .notice { displa
 .arr-row.lifted { position: relative; z-index: 2; box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }
 .arr-list .drop-line { position: absolute; left: 8px; right: 8px; margin-top: -1px; }
 
-/* 下にまだ続きがあることを示す、画面下の薄いぼかし（＋ボタンには届かない高さ） */
+/* 下にまだ続きがあることを示す、画面下のぼかし。＋ボタンの下の余白を3つに分け、
+   下の1/3は背景色そのもの、その上の1/3を背景色へのグラデーションにする */
 .bottom-fade {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 4; pointer-events: none;
-  height: calc((18px + env(safe-area-inset-bottom)) / 2);
-  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg));
+  height: calc((18px + env(safe-area-inset-bottom)) * 2 / 3);
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg) 50%, var(--bg));
   opacity: 0; transition: opacity .2s;
 }
 .bottom-fade.show { opacity: 1; }
