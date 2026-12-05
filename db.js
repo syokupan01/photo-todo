@@ -1,7 +1,7 @@
 // IndexedDB の薄いラッパー。データはこの端末の中だけに保存され、外部には送らない。
 const DB_NAME = 'photo-todo';
-const DB_VERSION = 1;
-export const STORES = ['cards', 'items', 'rules', 'photos', 'meta'];
+const DB_VERSION = 2; // 2: 完了の履歴（history）を追加
+export const STORES = ['cards', 'items', 'rules', 'photos', 'meta', 'history'];
 
 let dbPromise;
 

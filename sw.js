@@ -1,6 +1,6 @@
 // オフラインでも開けるように、アプリのファイルを端末に保存しておく。
 // アプリを更新したら CACHE の番号を上げること（次に開いたとき新しい版に切り替わる）。
-const CACHE = 'photo-todo-v2';
+const CACHE = 'photo-todo-v4';
 const ASSETS = [
   './', 'index.html', 'style.css', 'app.js', 'db.js', 'recur.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-512.png',

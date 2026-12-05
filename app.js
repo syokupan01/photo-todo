@@ -18,7 +18,9 @@ const markKey = (m) => (m && (MARKS[m] ? m : LEGACY_MARKS[m])) || null;
 const REPEAT_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>';
 const SUB_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M8 12l3 3 5-6"/></svg>';
 
-const state = { cards: [], items: [], rules: [] };
+// history：完了したタスクの記録（「完了した項目を消す」で消しても残る）
+// filter：ボードの絞り込み（印のキー。null なら全部表示）
+const state = { cards: [], items: [], rules: [], history: [], filter: null };
 const photoUrls = new Map(); // 写真ID → 縮小画像の表示用URL
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -35,6 +37,30 @@ const childrenOf = (listId, parentId) =>
   state.items.filter((i) => i.listId === listId && (i.parentId || null) === parentId).sort(byOrder);
 const ruleOf = (it) => (it?.ruleId ? state.rules.find((r) => r.id === it.ruleId) : null);
 
+// テーマカラー（[キー, 名前, ボタン等の色, 明るいときの背景]）。見た目はstyle.cssで定義
+const THEMES = [
+  ['', 'ブルー', '#2f6fed', '#f2f3f7'],
+  ['green', 'グリーン', '#1f9d55', '#edf5f0'],
+  ['pink', 'ピンク', '#e0508f', '#fbeff4'],
+  ['orange', 'オレンジ', '#e8822b', '#fbf2e9'],
+  ['purple', 'パープル', '#8a5cf6', '#f2effb'],
+  ['teal', 'ティール', '#0e9aa7', '#eaf5f6'],
+  ['mono', 'モノクロ', '#48484a', '#f0f0f0'],
+];
+const theme = {
+  get() { try { return localStorage.getItem('theme') || ''; } catch { return ''; } },
+  set(k) {
+    try { if (k) localStorage.setItem('theme', k); else localStorage.removeItem('theme'); } catch { /* 保存できなくても今回は反映 */ }
+    theme.apply(k);
+  },
+  apply(k) {
+    if (k) document.documentElement.dataset.theme = k; else delete document.documentElement.dataset.theme;
+    const t = THEMES.find((x) => x[0] === k) || THEMES[0];
+    document.querySelector('meta[name=theme-color][media*=light]')?.setAttribute('content', t[3]);
+  },
+};
+theme.apply(theme.get());
+
 const lastList = {
   get() { try { return localStorage.getItem('lastList'); } catch { return null; } },
   set(id) { try { localStorage.setItem('lastList', id); } catch { /* 保存できなくても動作に影響なし */ } },
@@ -46,8 +72,10 @@ const restoreInput = $('#restore-input');
 
 // ---------- 起動 ----------
 async function init() {
-  [state.cards, state.items, state.rules] = await Promise.all(['cards', 'items', 'rules'].map((s) => db.getAll(s)));
+  [state.cards, state.items, state.rules, state.history] =
+    await Promise.all(['cards', 'items', 'rules', 'history'].map((s) => db.getAll(s)));
   await migrate();
+  await backfillHistory();
   if (!(await db.get('meta', 'seeded'))) await seed();
   await runRules();
   render();
@@ -90,6 +118,28 @@ async function seed() {
   await db.put('meta', { id: 'seeded', at: Date.now() });
 }
 
+// ---------- 完了の履歴 ----------
+async function addHistory(it) {
+  const list = state.cards.find((c) => c.id === it.listId);
+  const h = {
+    id: uid(), itemId: it.id, text: it.text, listId: it.listId, listName: list?.name || '',
+    color: list?.color || '', mark: markKey(it.mark), sub: !!it.parentId, doneAt: it.doneAt || Date.now(),
+  };
+  state.history.push(h);
+  await db.put('history', h);
+}
+async function removeHistory(it) {
+  for (const h of state.history.filter((x) => x.itemId === it.id)) await db.del('history', h.id);
+  state.history = state.history.filter((x) => x.itemId !== it.id);
+}
+// 履歴の機能より前に完了していた項目も、履歴に載せる（何度呼んでも重複しない）
+async function backfillHistory() {
+  const known = new Set(state.history.map((h) => h.itemId));
+  for (const it of state.items) {
+    if (it.done && !known.has(it.id)) await addHistory({ ...it, doneAt: it.doneAt || it.createdAt });
+  }
+}
+
 // 日付が来た繰り返しの項目を追加する（サブタスクも一緒に）
 async function runRules() {
   const t = today();
@@ -114,11 +164,38 @@ function scheduleMidnight() {
 function estimate(c) {
   if (c.type === 'photo') return 220;
   if (c.type === 'note') return 60 + Math.min(12, (c.body || '').split('\n').length) * 19;
-  return 48 + Math.max(1, state.items.filter((i) => i.listId === c.id).length) * 26;
+  const top = topItems(c.id);
+  const n = top.length + top.reduce((s, it) => s + childrenOf(c.id, it.id).length, 0);
+  return 48 + Math.max(1, n) * 24;
+}
+
+// 絞り込み中に表示するタスク（親タスクの印で判定。サブタスクは親と一緒に出す）
+const topItems = (listId) => {
+  const top = childrenOf(listId, null);
+  return state.filter ? top.filter((it) => markKey(it.mark) === state.filter) : top;
+};
+
+function renderFilterBar() {
+  const bar = $('#filter-bar');
+  const f = state.filter && MARKS[state.filter];
+  $('#btn-filter').classList.toggle('on', !!f);
+  bar.hidden = !f;
+  bar.innerHTML = f
+    ? `<button class="filter-chip" data-act="clear-filter" aria-label="絞り込みを解除"><span class="mark-${state.filter}">${f.sym}</span>${f.label}のみ<span class="x">✕</span></button>`
+    : '';
 }
 
 function render() {
-  const cards = [...state.cards].sort(byOrder);
+  renderFilterBar();
+  let cards = [...state.cards].sort(byOrder);
+  if (state.filter) {
+    // 絞り込み中はリストだけを、該当するタスクがあるものに限って表示
+    cards = cards.filter((c) => c.type === 'list' && topItems(c.id).length);
+    if (!cards.length) {
+      board.innerHTML = `<p class="empty-board">${MARKS[state.filter].label} の印が付いたタスクはありません</p>`;
+      return;
+    }
+  }
   if (!cards.length) {
     board.innerHTML = '<p class="empty-board">左上のボタンからリスト・メモ・写真を追加できます</p>';
     return;
@@ -137,7 +214,7 @@ function render() {
 
 function cardHTML(c) {
   if (c.type === 'list') {
-    const top = childrenOf(c.id, null);
+    const top = topItems(c.id);
     const rows = top.map((it) => itemHTML(it, false) + childrenOf(c.id, it.id).map((ch) => itemHTML(ch, true)).join('')).join('');
     return `<section class="card list" data-card="${c.id}" style="--c:${esc(c.color)}">
       <div class="card-head">
@@ -192,6 +269,8 @@ board.addEventListener('click', async (e) => {
       item.done = !item.done;
       item.doneAt = item.done ? Date.now() : null;
       await db.put('items', item);
+      if (item.done) await addHistory(item);
+      else await removeHistory(item);
       render();
       break;
     case 'item': taskSheet({ mode: 'item', item }); break;
@@ -210,6 +289,11 @@ $('#btn-task').addEventListener('click', () => {
 });
 $('#btn-new').addEventListener('click', () => listSheet(null));
 $('#btn-settings').addEventListener('click', settingsSheet);
+$('#btn-filter').addEventListener('click', filterSheet);
+$('#btn-history').addEventListener('click', historySheet);
+$('#filter-bar').addEventListener('click', (e) => {
+  if (e.target.closest('[data-act=clear-filter]')) { state.filter = null; render(); }
+});
 
 // ---------- 確認ダイアログ・お知らせ ----------
 function ask(message, buttons) {
@@ -284,23 +368,20 @@ function openSheet(title, html, setup) {
   return ctx;
 }
 
-function markPicker(current) {
-  const cur = markKey(current) || '';
-  const opts = [['', 'なし'], ...Object.entries(MARKS).map(([k, v]) => [k, `<span class="mark-${k}">${v.sym}</span> ${v.label}`])];
-  return `<div class="field"><span>印</span><div class="seg" data-role="mark">${opts
-    .map(([k, l]) => `<button type="button" data-mark="${k}" class="${cur === k ? 'on' : ''}">${l}</button>`)
-    .join('')}</div><input type="hidden" name="mark" value="${cur}"></div>`;
-}
-function bindMarkPicker(root) {
-  const seg = $('[data-role=mark]', root);
-  const input = $('input[name=mark]', root);
-  seg.addEventListener('click', (e) => {
-    const b = e.target.closest('[data-mark]');
-    if (!b) return;
-    seg.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
-    input.value = b.dataset.mark;
+// 選択肢の一覧を出して1つ選ぶ（タスク画面のリスト・印で使う）
+function pickSheet(title, options, current, onPick) {
+  openSheet(title, `<div class="radio-list" data-role="pick">${options
+    .map(([k, l]) => `<button type="button" data-k="${esc(k)}" class="${k === current ? 'on' : ''}">${l}</button>`).join('')}</div>`,
+  (body, ctx) => {
+    $('[data-role=pick]', body).addEventListener('click', (e) => {
+      const b = e.target.closest('[data-k]');
+      if (!b) return;
+      ctx.close();
+      onPick(b.dataset.k);
+    });
   });
 }
+const markOptions = () => [['', 'なし'], ...Object.entries(MARKS).map(([k, v]) => [k, `<span><span class="mark-${k}">${v.sym}</span> ${v.label}</span>`])];
 
 function colorPicker(current) {
   return `<div class="field"><span>色</span><div class="swatches" data-role="color">
@@ -465,30 +546,44 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
       <input type="text" name="text" class="task-title" placeholder="やることを入力" value="${esc(init.text)}" enterkeyhint="done" autocomplete="off">
       ${isChild ? '' : `<div class="subs" data-role="subs">${init.subs.map(subRowHTML).join('')}</div>
         <button type="button" class="add-sub" data-a="add-sub">${SUB_ICON}サブタスクを追加</button>`}
-      ${markPicker(init.mark)}
-      ${isChild ? '' : `<div class="opt-row">
-        <label class="field"><span>リスト</span><select name="list">${lists
-          .map((l) => `<option value="${l.id}"${l.id === init.listId ? ' selected' : ''}>${esc(l.name)}</option>`).join('')}</select></label>
-        <div class="field"><span>繰り返し</span>
-          <button type="button" class="repeat-btn" data-a="repeat">${REPEAT_ICON}<span data-role="repeat-label"></span><b class="chev">›</b></button>
-          <input type="hidden" name="sched" value="${esc(init.sched ? JSON.stringify(init.sched) : '')}">
-        </div>
-        <p class="hint" data-role="repeat-hint"></p>
-      </div>`}
+      <div class="opt-bar">
+        ${isChild ? '' : `<button type="button" class="opt" data-a="pick-list" aria-label="リストを選ぶ"><span class="dot" data-role="list-dot"></span><span class="lbl" data-role="list-label"></span></button>
+        <button type="button" class="opt" data-a="repeat" aria-label="繰り返しを設定">${REPEAT_ICON}<span class="lbl" data-role="repeat-label"></span></button>`}
+        <button type="button" class="opt" data-a="pick-mark" aria-label="印を選ぶ"><span data-role="mark-sym"></span><span class="lbl" data-role="mark-label"></span></button>
+      </div>
+      <input type="hidden" name="mark" value="${markKey(init.mark) || ''}">
+      ${isChild ? '' : `<input type="hidden" name="list" value="${esc(init.listId || '')}">
+        <input type="hidden" name="sched" value="${esc(init.sched ? JSON.stringify(init.sched) : '')}">
+        <p class="hint" data-role="repeat-hint"></p>`}
       <button class="btn primary">${mode === 'new' ? '追加' : '保存'}</button>
       ${mode === 'item' ? moveButtons('↑ 上へ', '↓ 下へ') : ''}
       ${mode === 'new' ? '' : `<button type="button" class="btn danger" data-a="del">${mode === 'rule' ? 'この繰り返しを削除' : '削除'}</button>`}
     </form>`, (body, ctx) => {
     const f = $('form', body);
-    bindMarkPicker(body);
     const subs = $('[data-role=subs]', body);
     const getSched = () => (f.sched?.value ? JSON.parse(f.sched.value) : null);
+
+    // 横並びボタンの表示（今の設定を短く出す）
+    const drawMark = () => {
+      const k = f.mark.value;
+      $('[data-role=mark-sym]', body).innerHTML = k ? `<span class="mark-${k}">${MARKS[k].sym}</span>` : '<span class="mark-none">☆</span>';
+      $('[data-role=mark-label]', body).textContent = k ? MARKS[k].label : '印';
+      $('[data-a=pick-mark]', body).classList.toggle('on', !!k);
+    };
+    const drawList = () => {
+      if (!f.list) return;
+      const l = lists.find((x) => x.id === f.list.value);
+      $('[data-role=list-dot]', body).style.setProperty('--c', l?.color || 'var(--sub)');
+      $('[data-role=list-label]', body).textContent = l?.name || 'リスト';
+    };
+    drawMark();
+    drawList();
 
     const drawRepeat = () => {
       if (!f.sched) return;
       const sc = getSched();
-      $('[data-role=repeat-label]', body).textContent = describeSched(sc);
-      $('.repeat-btn', body).classList.toggle('on', !!sc);
+      $('[data-role=repeat-label]', body).textContent = sc ? describeSched(sc) : '繰り返し';
+      $('[data-a=repeat]', body).classList.toggle('on', !!sc);
       let hint = '';
       if (sc) {
         const from = mode === 'item' ? addDays(today(), 1) : today();
@@ -521,6 +616,13 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
       if (a === 'rm-sub') e.target.closest('.subrow').remove();
       if (a === 'repeat') {
         repeatSheet(getSched(), (sc) => { f.sched.value = sc ? JSON.stringify(sc) : ''; drawRepeat(); });
+      }
+      if (a === 'pick-list') {
+        pickSheet('リスト', lists.map((l) => [l.id, `<span class="pick-list" style="--c:${esc(l.color)}"><span class="dot"></span>${esc(l.name)}</span>`]),
+          f.list.value, (k) => { f.list.value = k; drawList(); });
+      }
+      if (a === 'pick-mark') {
+        pickSheet('印', markOptions(), f.mark.value, (k) => { f.mark.value = k; drawMark(); });
       }
       if (a === 'prev' || a === 'next') await swapOrder(siblings(item), item, a === 'prev' ? -1 : 1, 'items');
       if (a === 'del') await onDelete();
@@ -611,7 +713,7 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
     });
 
     if (mode === 'new') f.text.focus();
-    if (openRepeat) setTimeout(() => $('.repeat-btn', body)?.click(), 0);
+    if (openRepeat) setTimeout(() => $('[data-a=repeat]', body)?.click(), 0);
   });
 }
 
@@ -893,9 +995,83 @@ function photoSheet(card) {
   return ctx;
 }
 
+// ---------- 絞り込み ----------
+function filterSheet() {
+  const opts = [['', 'すべて表示'], ...Object.entries(MARKS).map(([k, v]) => [k, `<span><span class="mark-${k}">${v.sym}</span> ${v.label} のみ</span>`])];
+  openSheet('印で絞り込み', `<div class="radio-list" data-role="filter">${opts
+    .map(([k, l]) => `<button type="button" data-filter="${k}" class="${(state.filter || '') === k ? 'on' : ''}">${l}</button>`).join('')}</div>`,
+  (body, ctx) => {
+    $('[data-role=filter]', body).addEventListener('click', (e) => {
+      const b = e.target.closest('[data-filter]');
+      if (!b) return;
+      state.filter = b.dataset.filter || null;
+      ctx.close();
+      render();
+      window.scrollTo(0, 0);
+    });
+  });
+}
+
+// ---------- 完了の履歴 ----------
+function historySheet() {
+  const hist = [...state.history].sort((a, b) => b.doneAt - a.doneAt);
+  const now = new Date();
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const weekStart = dayStart - 6 * 86400000;
+  const count = (from) => hist.filter((h) => h.doneAt >= from).length;
+
+  // リストごとの完了率 ＝ 完了した数 ÷（完了した数＋まだ終わっていない数）
+  const rates = listCards().map((c) => {
+    const done = hist.filter((h) => h.listId === c.id).length;
+    const open = state.items.filter((i) => i.listId === c.id && !i.done).length;
+    const total = done + open;
+    const pct = total ? Math.round((done / total) * 100) : 0;
+    return `<li style="--c:${esc(c.color)}">
+      <div class="rate-head"><span class="dot"></span><span class="name">${esc(c.name)}</span><span class="num">${done} / ${total}件（${pct}%）</span></div>
+      <div class="bar"><i style="width:${pct}%"></i></div>
+    </li>`;
+  }).join('');
+
+  // 完了したタスクを日付ごとに（多すぎると重くなるので新しい順に200件まで）
+  const shown = hist.slice(0, 200);
+  const groups = new Map();
+  for (const h of shown) {
+    const d = ymd(new Date(h.doneAt));
+    if (!groups.has(d)) groups.set(d, []);
+    groups.get(d).push(h);
+  }
+  const time = (t) => { const d = new Date(t); return `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  const doneHTML = [...groups].map(([d, list]) => `<p class="done-day">${d === today() ? '今日' : fmtFull(d)}</p>
+    <ul class="done-list">${list.map((h) => {
+      const card = state.cards.find((c) => c.id === h.listId);
+      const mk = h.mark && MARKS[h.mark] ? `<span class="mark-${h.mark}">${MARKS[h.mark].sym}</span> ` : '';
+      return `<li style="--c:${esc(card?.color || h.color || 'var(--sub)')}"><span class="dot"></span>
+        <span class="t">${mk}${esc(h.text)}<small>${esc(card?.name || h.listName)}${h.sub ? '・サブ' : ''}</small></span>
+        <span class="when">${time(h.doneAt)}</span></li>`;
+    }).join('')}</ul>`).join('');
+
+  openSheet('完了の履歴', `<div class="stack">
+      <div class="stats">
+        <div class="stat"><b>${count(dayStart)}</b><span>今日</span></div>
+        <div class="stat"><b>${count(weekStart)}</b><span>この7日間</span></div>
+        <div class="stat"><b>${hist.length}</b><span>これまで</span></div>
+      </div>
+      <p class="section-title">リストごとの完了率</p>
+      ${rates ? `<ul class="rates">${rates}</ul>` : '<p class="hint">リストがありません</p>'}
+      <p class="hint">完了率 ＝ 完了した数 ÷（完了した数＋まだ終わっていない数）。サブタスクも1件として数えます。</p>
+      <p class="section-title">完了したタスク</p>
+      <div>${doneHTML || '<p class="hint">まだありません。タスクにチェックを付けるとここに記録されます。</p>'}</div>
+      ${hist.length > shown.length ? `<p class="hint">新しい順に ${shown.length} 件を表示しています（全 ${hist.length} 件）</p>` : ''}
+    </div>`);
+}
+
 // ---------- 設定（繰り返し一覧・バックアップ） ----------
 function settingsSheet() {
+  const cur = theme.get();
   openSheet('設定', `<div class="stack">
+      <p class="section-title">テーマカラー</p>
+      <div class="themes" data-role="themes">${THEMES.map(([k, name, a, t]) =>
+        `<button type="button" class="theme${k === cur ? ' on' : ''}" data-theme="${k}" style="--a:${a};--t:${t}"><i></i>${name}</button>`).join('')}</div>
       <p class="section-title">繰り返し（日付が来たら自動で追加）</p>
       <ul class="rule-list" data-role="rules"></ul>
       <button class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
@@ -916,6 +1092,12 @@ function settingsSheet() {
     };
     drawRules();
     body.addEventListener('click', (e) => {
+      const th = e.target.closest('[data-theme]');
+      if (th) {
+        theme.set(th.dataset.theme);
+        body.querySelectorAll('.theme').forEach((b) => b.classList.toggle('on', b === th));
+        return;
+      }
       const ruleId = e.target.closest('[data-rule]')?.dataset.rule;
       if (ruleId) taskSheet({ mode: 'rule', rule: state.rules.find((r) => r.id === ruleId), onChange: drawRules });
       const a = e.target.closest('[data-a]')?.dataset.a;
@@ -950,7 +1132,7 @@ async function exportBackup(button) {
     }
     const data = {
       app: 'photo-todo', version: 2, exportedAt: new Date().toISOString(),
-      cards: state.cards, items: state.items, rules: state.rules, photos,
+      cards: state.cards, items: state.items, rules: state.rules, history: state.history, photos,
     };
     const name = `todo-backup-${today()}.json`;
     const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
@@ -990,7 +1172,7 @@ restoreInput.addEventListener('change', async () => {
       photos.push({ id: p.id, full: await (await fetch(p.full)).blob(), thumb: await (await fetch(p.thumb)).blob() });
     }
     await db.replaceAll({
-      cards: data.cards, items: data.items, rules: data.rules || [], photos,
+      cards: data.cards, items: data.items, rules: data.rules || [], history: data.history || [], photos,
       meta: [{ id: 'seeded', at: Date.now() }],
     });
     location.reload();
