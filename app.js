@@ -39,7 +39,12 @@ const $ = (sel, root = document) => root.querySelector(sel);
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const byOrder = (a, b) => a.order - b.order;
-const today = () => ymd(new Date());
+// 「1日」の区切り。設定で 0時 か 4時 を選べる（4時なら深夜0〜4時はまだ前の日）
+const dayHour = () => prefs.dayStartHour();
+const dayOf = (t = Date.now()) => ymd(new Date(t - dayHour() * 3600000)); // その時刻が何日扱いか
+const today = () => dayOf();
+// 今日（区切り後）が始まった時刻
+const dayStartMs = () => { const d = parseYmd(today()); d.setHours(dayHour(), 0, 0, 0); return d.getTime(); };
 const fmtMD = (s) => { const [, m, d] = s.split('-').map(Number); return `${m}/${d}`; };
 const fmtFull = (s) => `${s.replaceAll('-', '/')}（${WEEK[parseYmd(s).getDay()]}）`;
 const nextOrder = (arr) => (arr.length ? Math.max(...arr.map((x) => x.order)) + 1 : 0);
@@ -76,6 +81,8 @@ theme.apply(theme.get());
 // この端末での小さな設定（バックアップにも含める）
 const prefs = {
   autoTidy() { try { return localStorage.getItem('autoTidy') !== '0'; } catch { return true; } },
+  dayStartHour() { try { return localStorage.getItem('dayStartHour') === '4' ? 4 : 0; } catch { return 0; } },
+  setDayStartHour(h) { try { localStorage.setItem('dayStartHour', String(h === 4 ? 4 : 0)); } catch { /* 保存できなくても動作に影響なし */ } },
   setAutoTidy(on) { try { localStorage.setItem('autoTidy', on ? '1' : '0'); } catch { /* 保存できなくても動作に影響なし */ } },
 };
 
@@ -84,13 +91,17 @@ const lastList = {
   set(id) { try { localStorage.setItem('lastList', id); } catch { /* 保存できなくても動作に影響なし */ } },
 };
 
-// iPhoneでキーボードが出ると「見えている範囲」が狭くなる。下から出る画面をその範囲に合わせ、
-// 入力欄がキーボードに隠れないようにする（2回目以降に開いたときも毎回合わせる）
+// iPhoneでキーボードが出ると「見えている範囲」が狭くなる。キーボードで隠れる高さ（--kb）を測り、
+// 下から出る画面の中身をキーボードのすぐ上に置く（2回目以降に開いたときも毎回合わせる）。
+// --vv-top は iPhone が画面全体を上にずらした量（後ろの一覧を逆にずらして止まって見せる）
 const vv = window.visualViewport;
 function fitViewport() {
   if (!vv) return;
   document.documentElement.style.setProperty('--vv-h', `${vv.height}px`);
   document.documentElement.style.setProperty('--vv-top', `${vv.offsetTop}px`);
+  const kb = Math.max(0, document.documentElement.clientHeight - vv.height - vv.offsetTop);
+  document.documentElement.style.setProperty('--kb', `${Math.round(kb)}px`);
+  document.body.classList.toggle('kb-open', kb > 60);
 }
 // iPhoneのSafariは、これがないと「押している間」の見た目（:active）を出さない
 document.addEventListener('touchstart', () => {}, { passive: true });
@@ -197,8 +208,7 @@ async function runRules() {
 // 未完了の親の下にある完了済みサブタスクは、進み具合が分かるように残す。
 async function tidyDone() {
   if (!prefs.autoTidy()) return 0;
-  const now = new Date();
-  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dayStart = dayStartMs();
   const old = state.items.filter((i) => !i.parentId && i.done && (i.doneAt || 0) < dayStart);
   if (old.length) await deleteItems(old);
   return old.length;
@@ -210,10 +220,12 @@ async function dailyUpkeep() {
   await runRules();
 }
 
+// 次に日付が切り替わる時刻（0時か4時）に、繰り返しの追加と片付けをする
+let dayTimer = null;
 function scheduleMidnight() {
-  const now = new Date();
-  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
-  setTimeout(async () => { await dailyUpkeep(); render(); scheduleMidnight(); }, next - now);
+  clearTimeout(dayTimer);
+  const next = dayStartMs() + 86400000 + 5000;
+  dayTimer = setTimeout(async () => { await dailyUpkeep(); render(); scheduleMidnight(); }, Math.max(1000, next - Date.now()));
 }
 
 // ---------- 描画 ----------
@@ -511,10 +523,15 @@ const snapshot = (root) => [...root.querySelectorAll('[name]')]
   .filter((el) => el.type !== 'file' && String(el.value).trim() !== '')
   .map((el) => `${el.name}=${el.value}`).join('\n');
 
-function openSheet(title, html, setup) {
+// page: true なら、下から出る画面ではなく、横から出る全画面（設定など）
+function openSheet(title, html, setup, { page = false } = {}) {
   const ov = document.createElement('div');
-  ov.className = 'overlay';
-  ov.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+  ov.className = page ? 'overlay page-ov' : 'overlay';
+  ov.innerHTML = page
+    ? `<div class="sheet page" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="sheet-head"><button class="back-btn" data-close aria-label="戻る">‹ 戻る</button><h2>${esc(title)}</h2><span></span></div>
+      <div class="sheet-body">${html}</div></div>`
+    : `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
     <div class="sheet-head"><h2>${esc(title)}</h2><button class="icon-btn" data-close aria-label="閉じる">✕</button></div>
     <div class="sheet-body">${html}</div></div>`;
   document.body.appendChild(ov);
@@ -942,121 +959,140 @@ async function updateItem(item, { text, mark, listId, rows, isChild }) {
 }
 
 // ---------- 繰り返しの設定画面（Googleカレンダー風） ----------
+// 「2026年1月1日（木）」の形
+const fmtJa = (s) => { const d = parseYmd(s); return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日（${WEEK[d.getDay()]}）`; };
+
+// 繰り返しの設定：繰り返さない／毎日／毎週／毎月／カスタム を選び、曜日や日にちを選ぶ
 function repeatSheet(current, onDone) {
-  const start0 = current?.start || today();
-  const opt = (v, label, cur) => `<option value="${v}"${String(cur) === String(v) ? ' selected' : ''}>${label}</option>`;
-  const range = (a, b, fmt) => Array.from({ length: b - a + 1 }, (_, i) => a + i).map(fmt).join('');
   const c = current ? normalizeSched(current) : null;
+  const start0 = c?.start || today();
   const d0 = parseYmd(start0);
+  const simple = c && (Number(c.interval) || 1) === 1 && ['daily', 'weekly', 'monthly'].includes(c.freq);
+  // 画面の状態（ここから保存する形を作る）
+  const st = {
+    choice: !c ? 'none' : c.freq === 'once' ? 'once' : simple ? c.freq : 'custom',
+    start: start0,
+    unit: c && c.freq !== 'once' ? c.freq : 'weekly', // カスタムの単位
+    interval: Number(c?.interval) || 1,
+    weekdays: c?.weekdays?.length ? c.weekdays.map(Number) : [d0.getDay()],
+    monthMode: c?.monthMode || 'day',
+    day: (c?.freq === 'monthly' && c.monthMode === 'day') || c?.freq === 'yearly' ? Number(c.day) : d0.getDate(),
+    nth: c?.monthMode === 'nth' ? Number(c.nth) : Math.min(4, Math.ceil(d0.getDate() / 7)),
+    weekday: c?.monthMode === 'nth' ? Number(c.weekday) : d0.getDay(),
+    month: c?.freq === 'yearly' ? Number(c.month) : d0.getMonth() + 1,
+  };
+  const hadOnce = st.choice === 'once'; // 以前の版で作った「1回だけ」は、そのときだけ選択肢に出す
+
+  const freqOf = () => (st.choice === 'custom' ? st.unit : st.choice);
+  const sched = () => {
+    if (st.choice === 'none') return null;
+    if (st.choice === 'once') return { freq: 'once', interval: 1, start: st.start };
+    const freq = freqOf();
+    const s = { freq, interval: st.choice === 'custom' ? Math.max(1, Math.min(99, st.interval || 1)) : 1, start: st.start };
+    if (freq === 'weekly') s.weekdays = [...st.weekdays].sort((a, b) => a - b);
+    if (freq === 'monthly') {
+      s.monthMode = st.monthMode;
+      if (st.monthMode === 'day') s.day = st.day;
+      if (st.monthMode === 'nth') { s.nth = st.nth; s.weekday = st.weekday; }
+    }
+    if (freq === 'yearly') { s.month = st.month; s.day = st.day; }
+    return s;
+  };
+
+  // 部品
+  const seg = (role, items, cur) => `<div class="seg seg-fill" data-role="${role}">${items
+    .map(([v, l]) => `<button type="button" data-v="${v}" class="${String(v) === String(cur) ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+  const weekdaysHTML = () => `<div class="weekdays" data-role="wd">${WEEK
+    .map((w, i) => `<button type="button" data-v="${i}" class="${st.weekdays.includes(i) ? 'on' : ''}">${w}</button>`).join('')}</div>`;
+  const gridHTML = (role, n, cur, suffix) => `<div class="num-grid" data-role="${role}">${Array.from({ length: n }, (_, i) => i + 1)
+    .map((v) => `<button type="button" data-v="${v}" class="${v === cur ? 'on' : ''}" aria-label="${v}${suffix}">${v}</button>`).join('')}</div>`;
+  const monthlyHTML = () => `${seg('mm', [['day', '日にち'], ['nth', '第◯曜日'], ['last', '月末']], st.monthMode)}
+    ${st.monthMode === 'day' ? gridHTML('day', 31, st.day, '日') : ''}
+    ${st.monthMode === 'nth' ? `${seg('nth', [[1, '第1'], [2, '第2'], [3, '第3'], [4, '第4'], [-1, '最終']], st.nth)}
+      <div class="weekdays" data-role="nwd">${WEEK.map((w, i) => `<button type="button" data-v="${i}" class="${i === st.weekday ? 'on' : ''}">${w}</button>`).join('')}</div>` : ''}
+    ${st.monthMode === 'last' ? '<p class="hint">毎月の最終日に追加します</p>' : ''}`;
+  const yearlyHTML = () => `<p class="section-title">月</p>${gridHTML('month', 12, st.month, '月')}<p class="section-title">日</p>${gridHTML('day', 31, st.day, '日')}`;
+  const detailHTML = () => {
+    const freq = freqOf();
+    let h = '';
+    if (st.choice === 'custom') {
+      h += `<div class="inline"><input type="number" name="interval" min="1" max="99" value="${st.interval}" inputmode="numeric" aria-label="間隔">
+        ${seg('unit', [['daily', '日'], ['weekly', '週'], ['monthly', 'か月'], ['yearly', '年']], st.unit)}<span>ごと</span></div>`;
+    }
+    if (freq === 'weekly' && st.choice !== 'once') h += `<p class="section-title">曜日（複数選べます）</p>${weekdaysHTML()}`;
+    if (freq === 'monthly') h += `<p class="section-title">繰り返す日</p>${monthlyHTML()}`;
+    if (freq === 'yearly' && st.choice === 'custom') h += yearlyHTML();
+    return h;
+  };
 
   openSheet('繰り返し', `<form class="stack">
-      <label class="field"><span>開始日（この日から数えます）</span><input type="date" name="start" value="${start0}"></label>
-      <div class="radio-list" data-role="presets"></div>
-      <input type="hidden" name="choice" value="">
-      <div class="custom" data-role="custom" hidden>
-        <div class="inline"><input type="number" name="interval" min="1" max="99" value="${c?.interval || 1}" inputmode="numeric" aria-label="間隔">
-          <select name="freq">${opt('daily', '日ごと', c?.freq)}${opt('weekly', '週ごと', c?.freq || 'weekly')}${opt('monthly', 'か月ごと', c?.freq)}${opt('yearly', '年ごと', c?.freq)}</select></div>
-        <div data-part="weekly"><div class="weekdays" data-role="weekdays">${WEEK.map((w, i) => `<button type="button" data-wd="${i}">${w}</button>`).join('')}</div>
-          <input type="hidden" name="weekdays" value="${esc((c?.weekdays || [d0.getDay()]).join(','))}"></div>
-        <div data-part="monthly" class="stack">
-          <select name="monthMode">${opt('day', '日付で指定', c?.monthMode || 'day')}${opt('nth', '第◯曜日で指定', c?.monthMode)}${opt('last', '月末', c?.monthMode)}</select>
-          <select name="mday" data-mode="day">${range(1, 31, (i) => opt(i, `${i}日`, c?.monthMode === 'day' ? c.day : d0.getDate()))}</select>
-          <div class="row" data-mode="nth"><select name="nth">${[1, 2, 3, 4, 5, -1].map((n) => opt(n, n === -1 ? '最終' : `第${n}`, c?.monthMode === 'nth' ? c.nth : Math.min(4, Math.ceil(d0.getDate() / 7)))).join('')}</select>
-            <select name="nweekday">${WEEK.map((w, i) => opt(i, `${w}曜日`, c?.monthMode === 'nth' ? c.weekday : d0.getDay())).join('')}</select></div>
-        </div>
-        <div data-part="yearly" class="row"><select name="ymonth">${range(1, 12, (i) => opt(i, `${i}月`, c?.freq === 'yearly' ? c.month : d0.getMonth() + 1))}</select>
-          <select name="yday">${range(1, 31, (i) => opt(i, `${i}日`, c?.freq === 'yearly' ? c.day : d0.getDate()))}</select></div>
-      </div>
+      <div class="field"><span>開始日（この日から数えます）</span>
+        <label class="date-btn"><span data-role="start-label"></span><span class="chev">›</span>
+          <input type="date" name="start" value="${start0}" aria-label="開始日"></label></div>
+      <div class="radio-list" data-role="choices"></div>
+      <div class="stack repeat-detail" data-role="detail"></div>
+      <input type="hidden" name="state" value="">
       <p class="hint" data-role="next"></p>
       <button class="btn primary">決定</button>
     </form>`, (body, ctx) => {
     const f = $('form', body);
-    const custom = $('[data-role=custom]', body);
-    const presetsBox = $('[data-role=presets]', body);
-    let presets = [];
+    const choices = [['none', '繰り返さない'], ...(hadOnce ? [['once', '開始日に1回だけ']] : []),
+      ['daily', '毎日'], ['weekly', '毎週'], ['monthly', '毎月'], ['custom', 'カスタム']];
 
-    const customSched = () => {
-      const s = { freq: f.freq.value, interval: Math.max(1, Math.min(99, Number(f.interval.value) || 1)), start: f.start.value };
-      if (s.freq === 'weekly') {
-        s.weekdays = f.weekdays.value ? f.weekdays.value.split(',').map(Number) : [];
-      } else if (s.freq === 'monthly') {
-        s.monthMode = f.monthMode.value;
-        if (s.monthMode === 'day') s.day = Number(f.mday.value);
-        if (s.monthMode === 'nth') { s.nth = Number(f.nth.value); s.weekday = Number(f.nweekday.value); }
-      } else if (s.freq === 'yearly') {
-        s.month = Number(f.ymonth.value);
-        s.day = Number(f.yday.value);
-      }
-      return s;
-    };
-    const currentSched = () => {
-      const ch = f.choice.value;
-      if (ch === 'none') return null;
-      if (ch === 'once') return { freq: 'once', interval: 1, start: f.start.value };
-      if (ch === 'custom') return customSched();
-      return presets.find((p) => p.key === ch)?.sched || null;
-    };
-
-    const drawPresets = () => {
-      presets = presetsFor(f.start.value || today());
-      const items = [['none', '繰り返さない'], ['once', `${f.start.value ? fmtMD(f.start.value) : '開始日'} に1回だけ追加`],
-        ...presets.map((p) => [p.key, p.label]), ['custom', 'カスタム…']];
-      if (!items.some(([k]) => k === f.choice.value)) f.choice.value = 'custom';
-      presetsBox.innerHTML = items.map(([k, l]) => `<button type="button" data-choice="${k}" class="${f.choice.value === k ? 'on' : ''}">${esc(l)}</button>`).join('');
-    };
-    const drawCustom = () => {
-      custom.hidden = f.choice.value !== 'custom';
-      const freq = f.freq.value;
-      custom.querySelectorAll('[data-part]').forEach((p) => { p.hidden = p.dataset.part !== freq; });
-      custom.querySelectorAll('[data-mode]').forEach((p) => { p.hidden = p.dataset.mode !== f.monthMode.value; });
-      const wds = f.weekdays.value.split(',');
-      custom.querySelectorAll('[data-wd]').forEach((b) => b.classList.toggle('on', wds.includes(b.dataset.wd)));
-    };
     const drawNext = () => {
-      const sc = currentSched();
+      f.state.value = JSON.stringify(sched()); // 編集したかどうかの判定用
+      const sc = sched();
       let msg = '繰り返しません';
       if (sc) {
         if (sc.freq === 'weekly' && !sc.weekdays.length) msg = '曜日を1つ以上選んでください';
         else {
-          const n = nextOccurrence(sc, f.start.value < today() ? today() : f.start.value);
-          msg = n ? `次に追加される日：${fmtFull(n)}（${describeSched(sc)}）` : 'この先、追加される日はありません';
+          const n = nextOccurrence(sc, st.start < today() ? today() : st.start);
+          msg = n ? `次に追加される日：${fmtJa(n)}（${describeSched(sc)}）` : 'この先、追加される日はありません';
         }
       }
       $('[data-role=next]', body).textContent = msg;
     };
-    const redraw = () => { drawPresets(); drawCustom(); drawNext(); };
-
-    // 開いたときの選択状態
-    if (!c) f.choice.value = 'none';
-    else if (c.freq === 'once') f.choice.value = 'once';
-    else {
-      const hit = presetsFor(start0).find((p) => sameSched(p.sched, c));
-      f.choice.value = hit ? hit.key : 'custom';
-    }
-    redraw();
-
-    presetsBox.addEventListener('click', (e) => {
-      const k = e.target.closest('[data-choice]')?.dataset.choice;
-      if (!k) return;
-      f.choice.value = k;
-      redraw();
-    });
-    $('[data-role=weekdays]', body).addEventListener('click', (e) => {
-      const b = e.target.closest('[data-wd]');
-      if (!b) return;
-      const set = new Set(f.weekdays.value ? f.weekdays.value.split(',') : []);
-      if (set.has(b.dataset.wd)) set.delete(b.dataset.wd); else set.add(b.dataset.wd);
-      f.weekdays.value = [...set].sort().join(',');
-      drawCustom();
+    const draw = () => {
+      $('[data-role=start-label]', body).textContent = fmtJa(st.start);
+      $('[data-role=choices]', body).innerHTML = choices
+        .map(([k, l]) => `<button type="button" data-choice="${k}" class="${st.choice === k ? 'on' : ''}">${l}</button>`).join('');
+      const detail = $('[data-role=detail]', body);
+      detail.innerHTML = detailHTML();
+      detail.hidden = !detail.innerHTML.trim();
       drawNext();
+    };
+    draw();
+
+    body.addEventListener('click', (e) => {
+      const ch = e.target.closest('[data-choice]')?.dataset.choice;
+      if (ch) { st.choice = ch; draw(); return; }
+      const b = e.target.closest('[data-role] > button[data-v]');
+      if (!b) return;
+      const role = b.parentElement.dataset.role;
+      const v = b.dataset.v;
+      if (role === 'unit') st.unit = v;
+      if (role === 'mm') st.monthMode = v;
+      if (role === 'day') st.day = Number(v);
+      if (role === 'month') st.month = Number(v);
+      if (role === 'nth') st.nth = Number(v);
+      if (role === 'nwd') st.weekday = Number(v);
+      if (role === 'wd') {
+        const n = Number(v);
+        st.weekdays = st.weekdays.includes(n) ? st.weekdays.filter((x) => x !== n) : [...st.weekdays, n];
+      }
+      draw();
     });
-    f.addEventListener('change', redraw);
-    f.addEventListener('input', (e) => { if (e.target.name === 'interval') drawNext(); });
+    f.addEventListener('input', (e) => {
+      if (e.target.name === 'interval') { st.interval = Number(e.target.value) || 1; drawNext(); }
+      if (e.target.name === 'start' && e.target.value) { st.start = e.target.value; draw(); }
+    });
+    f.addEventListener('change', (e) => {
+      if (e.target.name === 'start' && e.target.value) { st.start = e.target.value; draw(); }
+    });
 
     f.addEventListener('submit', (e) => {
       e.preventDefault();
-      if (!f.start.value) { toast('開始日を選んでください'); return; }
-      const sc = currentSched();
+      const sc = sched();
       if (sc?.freq === 'weekly' && !sc.weekdays.length) { toast('曜日を1つ以上選んでください'); return; }
       onDone(sc);
       ctx.close();
@@ -1208,8 +1244,7 @@ function filterSheet() {
 // ---------- 完了の履歴 ----------
 function historySheet() {
   const hist = [...state.history].sort((a, b) => b.doneAt - a.doneAt);
-  const now = new Date();
-  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dayStart = dayStartMs();
   const weekStart = dayStart - 6 * 86400000;
   const count = (from) => hist.filter((h) => h.doneAt >= from).length;
 
@@ -1229,7 +1264,7 @@ function historySheet() {
   const shown = hist.slice(0, 200);
   const groups = new Map();
   for (const h of shown) {
-    const d = ymd(new Date(h.doneAt));
+    const d = dayOf(h.doneAt);
     if (!groups.has(d)) groups.set(d, []);
     groups.get(d).push(h);
   }
@@ -1255,7 +1290,7 @@ function historySheet() {
       <p class="section-title">完了したタスク</p>
       <div>${doneHTML || '<p class="hint">まだありません。タスクにチェックを付けるとここに記録されます。</p>'}</div>
       ${hist.length > shown.length ? `<p class="hint">新しい順に ${shown.length} 件を表示しています（全 ${hist.length} 件）</p>` : ''}
-    </div>`);
+    </div>`, null, { page: true });
 }
 
 // ---------- 設定（繰り返し一覧・バックアップ） ----------
@@ -1265,7 +1300,11 @@ function settingsSheet() {
       <p class="section-title">テーマカラー</p>
       <div class="themes" data-role="themes">${THEMES.map(([k, name, a, t]) =>
         `<button type="button" class="theme${k === cur ? ' on' : ''}" data-theme="${k}" style="--a:${a};--t:${t}"><i></i>${name}</button>`).join('')}</div>
-      <p class="section-title">繰り返し（日付が来たら自動で追加）</p>
+      <p class="section-title">日付の切り替わり</p>
+      <div class="seg seg-fill" data-role="dayhour">${[[0, '0時'], [4, '4時']]
+        .map(([h, l]) => `<button type="button" data-hour="${h}" class="${prefs.dayStartHour() === h ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <p class="hint">4時にすると、深夜0〜4時はまだ前の日として扱います（繰り返しの追加、完了したタスクの片付け、履歴の「今日」）。</p>
+      <p class="section-title">繰り返し（タップで編集）</p>
       <ul class="rule-list" data-role="rules"></ul>
       <button class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
       <p class="section-title">完了したタスク</p>
@@ -1285,11 +1324,20 @@ function settingsSheet() {
       ul.innerHTML = rules.length ? rules.map((r) => {
         const list = state.cards.find((c) => c.id === r.listId);
         const next = nextOccurrence(r.sched, addDays(today(), 1));
-        return `<li><button data-rule="${r.id}">${esc(r.text)}<small>${esc(describeSched(r.sched))} → ${esc(list?.name || '（リストなし）')}${next ? `・次回 ${fmtMD(next)}` : '・終了'}</small></button></li>`;
+        return `<li><button data-rule="${r.id}"><span>${esc(r.text)}<small>${esc(describeSched(r.sched))} → ${esc(list?.name || '（リストなし）')}${next ? `・次回 ${fmtMD(next)}` : '・終了'}</small></span><b class="chev">›</b></button></li>`;
       }).join('') : '<li class="hint">まだありません。タスクの「繰り返し」から設定できます。</li>';
     };
     drawRules();
     body.addEventListener('click', (e) => {
+      const hb = e.target.closest('[data-hour]');
+      if (hb) {
+        const h = Number(hb.dataset.hour);
+        prefs.setDayStartHour(h);
+        body.querySelectorAll('[data-hour]').forEach((b) => b.classList.toggle('on', b === hb));
+        scheduleMidnight();
+        dailyUpkeep().then(() => { render(); drawRules(); });
+        return;
+      }
       const th = e.target.closest('[data-theme]');
       if (th) {
         theme.set(th.dataset.theme);
@@ -1316,7 +1364,7 @@ function settingsSheet() {
     navigator.storage?.estimate?.().then(({ usage }) => {
       if (usage != null) $('[data-role=usage]', body).textContent = `使用中の保存容量：約 ${(usage / 1024 / 1024).toFixed(1)} MB`;
     });
-  });
+  }, { page: true });
 }
 
 // ---------- バックアップ ----------
@@ -1372,7 +1420,7 @@ async function exportBackup(button) {
     const data = {
       app: 'photo-todo', version: 2, exportedAt: new Date().toISOString(),
       cards: state.cards, items: state.items, rules: state.rules, history: state.history, photos,
-      prefs: { theme: theme.get(), autoTidy: prefs.autoTidy() },
+      prefs: { theme: theme.get(), autoTidy: prefs.autoTidy(), dayStartHour: prefs.dayStartHour() },
     };
     const name = `todo-backup-${today()}.json`;
     const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
@@ -1382,10 +1430,16 @@ async function exportBackup(button) {
     button.classList.add('primary'); // 次に押すボタンだと分かるよう、色を変える
     button.dataset.a = '';
     button.onclick = async () => {
-      if (navigator.canShare?.({ files: [file] })) {
+      // iPhone：共有シートから「"ファイル"に保存」。JSONの形で共有できない機種では、テキストの形で試す
+      const asText = new File([file], name, { type: 'text/plain' });
+      const shareFile = navigator.canShare?.({ files: [file] }) ? file : navigator.canShare?.({ files: [asText] }) ? asText : null;
+      if (shareFile) {
         try {
-          await navigator.share({ files: [file], title: name });
-        } catch { return; /* キャンセル：保存していないので記録しない */ }
+          await navigator.share({ files: [shareFile] });
+        } catch (err) {
+          if (err?.name !== 'AbortError') toast(`保存の画面を開けませんでした（${err?.name || err}）`);
+          return; // キャンセル・失敗：保存していないので記録しない
+        }
       } else {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(file);
@@ -1393,6 +1447,7 @@ async function exportBackup(button) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       }
+      toast('バックアップを保存しました');
       await markBackedUp();
       const info = document.querySelector('[data-role=last-backup]');
       if (info) info.textContent = lastBackupText(Date.now());
@@ -1426,6 +1481,7 @@ restoreInput.addEventListener('change', async () => {
     if (data.prefs) {
       theme.set(data.prefs.theme || '');
       prefs.setAutoTidy(data.prefs.autoTidy !== false);
+      prefs.setDayStartHour(Number(data.prefs.dayStartHour) || 0);
     }
     location.reload();
   } catch (err) {
