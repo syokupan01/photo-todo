@@ -61,6 +61,12 @@ const theme = {
 };
 theme.apply(theme.get());
 
+// この端末での小さな設定（バックアップにも含める）
+const prefs = {
+  autoTidy() { try { return localStorage.getItem('autoTidy') !== '0'; } catch { return true; } },
+  setAutoTidy(on) { try { localStorage.setItem('autoTidy', on ? '1' : '0'); } catch { /* 保存できなくても動作に影響なし */ } },
+};
+
 const lastList = {
   get() { try { return localStorage.getItem('lastList'); } catch { return null; } },
   set(id) { try { localStorage.setItem('lastList', id); } catch { /* 保存できなくても動作に影響なし */ } },
@@ -77,11 +83,12 @@ async function init() {
   await migrate();
   await backfillHistory();
   if (!(await db.get('meta', 'seeded'))) await seed();
-  await runRules();
+  await dailyUpkeep();
   render();
+  await checkBackupNotice();
   scheduleMidnight();
   document.addEventListener('visibilitychange', async () => {
-    if (document.visibilityState === 'visible') { await runRules(); render(); }
+    if (document.visibilityState === 'visible') { await dailyUpkeep(); render(); await checkBackupNotice(); }
   });
   navigator.storage?.persist?.().catch(() => {});
   if ('serviceWorker' in navigator && !['localhost', '127.0.0.1'].includes(location.hostname)) {
@@ -154,10 +161,27 @@ async function runRules() {
   }
 }
 
+// 前の日までに完了したタスク（サブタスクごと）をボードから片付ける。履歴には残る。
+// 未完了の親の下にある完了済みサブタスクは、進み具合が分かるように残す。
+async function tidyDone() {
+  if (!prefs.autoTidy()) return 0;
+  const now = new Date();
+  const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const old = state.items.filter((i) => !i.parentId && i.done && (i.doneAt || 0) < dayStart);
+  if (old.length) await deleteItems(old);
+  return old.length;
+}
+
+// 日付が変わったとき・アプリを開いたときの処理
+async function dailyUpkeep() {
+  await tidyDone();
+  await runRules();
+}
+
 function scheduleMidnight() {
   const now = new Date();
   const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
-  setTimeout(async () => { await runRules(); render(); scheduleMidnight(); }, next - now);
+  setTimeout(async () => { await dailyUpkeep(); render(); scheduleMidnight(); }, next - now);
 }
 
 // ---------- 描画 ----------
@@ -260,6 +284,7 @@ async function loadThumb(img) {
 
 // ---------- ボードの操作 ----------
 board.addEventListener('click', async (e) => {
+  if (drag.justDropped) { e.preventDefault(); e.stopPropagation(); return; } // ドラッグ直後のタップは無視
   const btn = e.target.closest('[data-act]');
   if (!btn) return;
   const card = state.cards.find((c) => c.id === btn.closest('[data-card]')?.dataset.card);
@@ -272,6 +297,14 @@ board.addEventListener('click', async (e) => {
       if (item.done) await addHistory(item);
       else await removeHistory(item);
       render();
+      if (item.done) {
+        toast('完了しました', async () => {
+          item.done = false;
+          item.doneAt = null;
+          await db.put('items', item);
+          await removeHistory(item);
+        });
+      }
       break;
     case 'item': taskSheet({ mode: 'item', item }); break;
     case 'add-item': taskSheet({ mode: 'new', listId: card.id }); break;
@@ -282,6 +315,95 @@ board.addEventListener('click', async (e) => {
       break;
   }
 });
+
+// ---------- 長押しして動かすと、同じリストの中で並べ替え ----------
+// タスクは同じ階層の中（タスク同士／同じ親のサブタスク同士）で動かす。サブタスクは親と一緒に動く。
+const LONG_PRESS = 400; // ミリ秒
+const drag = { timer: null, active: false, justDropped: false };
+
+board.addEventListener('pointerdown', (e) => {
+  if (state.filter || (e.pointerType === 'mouse' && e.button !== 0)) return; // 絞り込み中は並べ替えしない
+  const li = e.target.closest('.item');
+  if (!li || e.target.closest('.check')) return;
+  const item = state.items.find((i) => i.id === li.dataset.item);
+  if (!item) return;
+  cancelDrag();
+  Object.assign(drag, { item, li, x: e.clientX, y: e.clientY });
+  drag.timer = setTimeout(startDrag, LONG_PRESS);
+});
+
+function startDrag() {
+  drag.timer = null;
+  const { item, li } = drag;
+  const ul = li.closest('.items');
+  const els = (it) => [ul.querySelector(`[data-item="${it.id}"]`),
+    ...(it.parentId ? [] : childrenOf(it.listId, it.id).map((c) => ul.querySelector(`[data-item="${c.id}"]`)))].filter(Boolean);
+  // 並び替えの単位（タスク＋そのサブタスク）と、その位置
+  drag.blocks = siblings(item).sort(byOrder).map((it) => {
+    const e = els(it);
+    const top = e[0].getBoundingClientRect().top;
+    const bottom = e[e.length - 1].getBoundingClientRect().bottom;
+    return { it, els: e, top, bottom, mid: (top + bottom) / 2 };
+  });
+  if (drag.blocks.length < 2) return;
+  drag.active = true;
+  drag.ul = ul;
+  drag.mine = drag.blocks.find((b) => b.it === item);
+  drag.mine.els.forEach((el) => el.classList.add('lifted'));
+  drag.line = document.createElement('li');
+  drag.line.className = 'drop-line';
+  drag.line.setAttribute('aria-hidden', 'true');
+  ul.appendChild(drag.line);
+  document.body.classList.add('dragging');
+  navigator.vibrate?.(10);
+  moveDrag(drag.y);
+}
+
+function moveDrag(y) {
+  drag.y = y;
+  const dy = y - (drag.startY ??= y);
+  drag.mine.els.forEach((el) => { el.style.transform = `translateY(${dy}px)`; });
+  const others = drag.blocks.filter((b) => b !== drag.mine);
+  drag.index = others.filter((b) => b.mid < y).length;
+  const ulTop = drag.ul.getBoundingClientRect().top;
+  const edge = drag.index < others.length ? others[drag.index].top - 1 : others[others.length - 1].bottom + 1;
+  drag.line.style.top = `${edge - ulTop}px`;
+}
+
+async function endDrag() {
+  const others = drag.blocks.filter((b) => b !== drag.mine).map((b) => b.it);
+  others.splice(drag.index, 0, drag.item);
+  cancelDrag();
+  drag.justDropped = true;
+  setTimeout(() => { drag.justDropped = false; }, 350);
+  const changed = others.filter((it, k) => it.order !== k);
+  others.forEach((it, k) => { it.order = k; });
+  for (const it of changed) await db.put('items', it);
+  render();
+}
+
+function cancelDrag() {
+  clearTimeout(drag.timer);
+  drag.timer = null;
+  if (drag.active) {
+    drag.mine?.els.forEach((el) => { el.classList.remove('lifted'); el.style.transform = ''; });
+    drag.line?.remove();
+    document.body.classList.remove('dragging');
+  }
+  Object.assign(drag, { active: false, startY: undefined, blocks: null, mine: null, line: null });
+}
+
+window.addEventListener('pointermove', (e) => {
+  if (drag.active) { moveDrag(e.clientY); return; }
+  // 長押しの前に指が動いたら、スクロールとみなしてやめる
+  if (drag.timer && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 8) cancelDrag();
+});
+window.addEventListener('pointerup', () => { if (drag.active) endDrag(); else cancelDrag(); });
+window.addEventListener('pointercancel', cancelDrag);
+// ドラッグ中は画面がスクロールしないようにする（iPhone）
+document.addEventListener('touchmove', (e) => { if (drag.active) e.preventDefault(); }, { passive: false });
+// 長押しで出るメニューを出さない
+board.addEventListener('contextmenu', (e) => { if (drag.timer || drag.active) e.preventDefault(); });
 
 $('#btn-task').addEventListener('click', () => {
   if (!listCards().length) { toast('先に左上のボタンからリストを作成してください'); return; }
@@ -315,14 +437,40 @@ function ask(message, buttons) {
 const confirmDanger = async (message, okLabel = '削除') =>
   (await ask(message, [{ key: 'ok', label: okLabel, style: 'danger' }, { key: 'cancel', label: 'キャンセル' }])) === 'ok';
 
-function toast(message) {
+// undo を渡すと「元に戻す」ボタン付きで、少し長めに出す
+function toast(message, undo = null) {
   document.querySelector('.toast')?.remove();
   const t = document.createElement('div');
-  t.className = 'toast';
+  t.className = 'toast' + (undo ? ' has-undo' : '');
   t.setAttribute('role', 'status');
-  t.textContent = message;
+  t.innerHTML = `<span>${esc(message)}</span>${undo ? '<button type="button" class="undo">元に戻す</button>' : ''}`;
+  if (undo) {
+    $('.undo', t).addEventListener('click', async () => {
+      t.remove();
+      await undo();
+      render();
+    }, { once: true });
+  }
   document.body.appendChild(t);
-  setTimeout(() => t.remove(), 2800);
+  setTimeout(() => t.remove(), undo ? 5000 : 2800);
+}
+
+// 削除したものを元に戻すための控え（タスク＋サブタスク、繰り返し、繰り返しとのつながり）
+function deletionBackup(list, rule = null) {
+  const ids = new Set(list.map((i) => i.id));
+  for (const i of state.items) if (i.parentId && ids.has(i.parentId)) ids.add(i.id);
+  const items = state.items.filter((i) => ids.has(i.id));
+  const linked = rule ? state.items.filter((i) => i.ruleId === rule.id && !ids.has(i.id)).map((i) => i.id) : [];
+  return async () => {
+    for (const it of items) {
+      if (!state.items.includes(it)) state.items.push(it);
+      await db.put('items', it);
+    }
+    if (rule) {
+      await saveRule(rule);
+      for (const it of state.items.filter((i) => linked.includes(i.id))) { it.ruleId = rule.id; await db.put('items', it); }
+    }
+  };
 }
 
 // ---------- シート（下から出る画面） ----------
@@ -470,8 +618,10 @@ function listSheet(card) {
         const done = state.items.filter((i) => i.listId === card.id && i.done);
         if (!done.length) { toast('完了した項目はありません'); return; }
         if (!(await confirmDanger(`完了した ${done.length} 件を消しますか？\n（サブタスクも一緒に消えます）`, '消す'))) return;
+        const restore = deletionBackup(done);
         await deleteItems(done);
         render();
+        toast(`${done.length} 件を消しました`, restore);
       }
       if (a === 'del') {
         const n = state.items.filter((i) => i.listId === card.id).length;
@@ -639,12 +789,16 @@ function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat =
           { key: 'cancel', label: 'キャンセル' },
         ]);
         if (k !== 'only' && k !== 'all') return;
+        const restore = deletionBackup([item], k === 'all' ? curRule : null);
         if (k === 'all') await deleteRule(curRule);
         await deleteItems([item]);
+        toast('削除しました', restore);
       } else {
         const kids = state.items.filter((i) => i.parentId === item.id).length;
         if (!(await confirmDanger(kids ? `サブタスク ${kids} 件も一緒に削除されます。` : `「${item.text}」を削除しますか？`))) return;
+        const restore = deletionBackup([item]);
         await deleteItems([item]);
+        toast('削除しました', restore);
       }
       ctx.close();
       render();
@@ -1075,8 +1229,13 @@ function settingsSheet() {
       <p class="section-title">繰り返し（日付が来たら自動で追加）</p>
       <ul class="rule-list" data-role="rules"></ul>
       <button class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
+      <p class="section-title">完了したタスク</p>
+      <button type="button" class="switch-row" data-a="tidy" aria-pressed="${prefs.autoTidy()}">
+        <span>翌日になったらボードから片付ける<small>片付けたタスクも「完了の履歴」には残ります</small></span><i class="switch"></i>
+      </button>
       <p class="section-title">バックアップ</p>
       <p class="hint">データはこのiPhoneの中だけに保存されています。機種変更や万一に備えて、ときどき書き出してください（ファイルアプリに保存できます）。</p>
+      <p class="hint" data-role="last-backup"></p>
       <button class="btn" data-a="export">バックアップを作成</button>
       <button class="btn" data-a="import">バックアップから復元</button>
       <p class="hint" data-role="usage"></p>
@@ -1105,9 +1264,16 @@ function settingsSheet() {
         if (!listCards().length) { toast('先にリストを作成してください'); return; }
         taskSheet({ mode: 'new', openRepeat: true, onChange: drawRules });
       }
+      if (a === 'tidy') {
+        const on = !prefs.autoTidy();
+        prefs.setAutoTidy(on);
+        e.target.closest('button').setAttribute('aria-pressed', on);
+        if (on) toast('次に開いたとき、前の日までに完了したタスクを片付けます');
+      }
       if (a === 'export') exportBackup(e.target.closest('button'));
       if (a === 'import') { restoreInput.value = ''; restoreInput.click(); }
     });
+    lastBackupAt().then((at) => { $('[data-role=last-backup]', body).textContent = lastBackupText(at); });
     navigator.storage?.estimate?.().then(({ usage }) => {
       if (usage != null) $('[data-role=usage]', body).textContent = `使用中の保存容量：約 ${(usage / 1024 / 1024).toFixed(1)} MB`;
     });
@@ -1115,6 +1281,40 @@ function settingsSheet() {
 }
 
 // ---------- バックアップ ----------
+const DAY = 86400000;
+// 最後にバックアップした日時（なければ null）
+const lastBackupAt = async () => (await db.get('meta', 'lastBackup'))?.at || null;
+
+// しばらくバックアップしていなければ、ボードの上にお知らせを出す
+// （作ったことがあれば30日後、一度もなければ使い始めて7日後。「あとで」で7日間出さない）
+async function checkBackupNotice() {
+  const el = $('#notice');
+  const last = await lastBackupAt();
+  const since = last || (await db.get('meta', 'seeded'))?.at || Date.now();
+  const snooze = (await db.get('meta', 'backupSnooze'))?.until || 0;
+  const days = Math.floor((Date.now() - since) / DAY);
+  const due = state.items.length > 0 && Date.now() >= snooze && days >= (last ? 30 : 7);
+  el.hidden = !due;
+  if (!due) return;
+  el.innerHTML = `<span>${last ? `最後のバックアップから ${days} 日たちました` : 'まだバックアップを作っていません'}</span>
+    <button type="button" data-n="open">バックアップ</button><button type="button" data-n="later" aria-label="あとで">あとで</button>`;
+}
+$('#notice').addEventListener('click', async (e) => {
+  const n = e.target.closest('[data-n]')?.dataset.n;
+  if (!n) return;
+  if (n === 'later') await db.put('meta', { id: 'backupSnooze', until: Date.now() + 7 * DAY });
+  $('#notice').hidden = true;
+  if (n === 'open') settingsSheet();
+});
+function lastBackupText(at) {
+  if (!at) return '最後のバックアップ：まだ作成していません';
+  const days = Math.floor((Date.now() - at) / DAY);
+  return `最後のバックアップ：${fmtFull(ymd(new Date(at)))}${days > 0 ? `（${days}日前）` : '（今日）'}`;
+}
+async function markBackedUp(at = Date.now()) {
+  await db.put('meta', { id: 'lastBackup', at });
+  await checkBackupNotice();
+}
 const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
   const fr = new FileReader();
   fr.onload = () => resolve(fr.result);
@@ -1133,6 +1333,7 @@ async function exportBackup(button) {
     const data = {
       app: 'photo-todo', version: 2, exportedAt: new Date().toISOString(),
       cards: state.cards, items: state.items, rules: state.rules, history: state.history, photos,
+      prefs: { theme: theme.get(), autoTidy: prefs.autoTidy() },
     };
     const name = `todo-backup-${today()}.json`;
     const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
@@ -1142,7 +1343,9 @@ async function exportBackup(button) {
     button.dataset.a = '';
     button.onclick = async () => {
       if (navigator.canShare?.({ files: [file] })) {
-        try { await navigator.share({ files: [file], title: name }); } catch { /* キャンセル */ }
+        try {
+          await navigator.share({ files: [file], title: name });
+        } catch { return; /* キャンセル：保存していないので記録しない */ }
       } else {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(file);
@@ -1150,6 +1353,9 @@ async function exportBackup(button) {
         a.click();
         setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       }
+      await markBackedUp();
+      const info = document.querySelector('[data-role=last-backup]');
+      if (info) info.textContent = lastBackupText(Date.now());
     };
   } catch (err) {
     button.disabled = false;
@@ -1171,10 +1377,16 @@ restoreInput.addEventListener('change', async () => {
     for (const p of data.photos || []) {
       photos.push({ id: p.id, full: await (await fetch(p.full)).blob(), thumb: await (await fetch(p.thumb)).blob() });
     }
+    // 復元した内容はそのバックアップと同じなので、その日時を「最後のバックアップ」とする
+    const exported = Date.parse(data.exportedAt) || Date.now();
     await db.replaceAll({
       cards: data.cards, items: data.items, rules: data.rules || [], history: data.history || [], photos,
-      meta: [{ id: 'seeded', at: Date.now() }],
+      meta: [{ id: 'seeded', at: Date.now() }, { id: 'lastBackup', at: exported }],
     });
+    if (data.prefs) {
+      theme.set(data.prefs.theme || '');
+      prefs.setAutoTidy(data.prefs.autoTidy !== false);
+    }
     location.reload();
   } catch (err) {
     toast('復元できませんでした：' + err.message);
