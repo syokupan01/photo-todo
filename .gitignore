@@ -1,0 +1,4 @@
+# このPC専用の設定（他のPCでは使わない）
+.claude/
+node_modules/
+*.zip

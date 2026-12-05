@@ -1,0 +1,1004 @@
+import * as db from './db.js';
+import {
+  ymd, addDays, parseYmd, rulesToFire, nextOccurrence, describeSched, presetsFor, sameSched, normalizeSched, WEEK,
+} from './recur.js';
+
+// ---------- 定数・小道具 ----------
+const COLORS = ['#2f6fed', '#22a559', '#c43bd6', '#e8892b', '#e5484d', '#0fa3b1', '#8a5cf6', '#7c6f64'];
+// 印（選択肢に並ぶ順）
+const MARKS = {
+  someday: { sym: '☁', label: 'Someday' },
+  now: { sym: '●', label: 'Now' },
+  important: { sym: '★', label: 'Important' },
+  next: { sym: '▶', label: 'Next' },
+};
+const LEGACY_MARKS = { star: 'important', bolt: 'now', dot: 'next' }; // 旧版の印を読み替える
+const markKey = (m) => (m && (MARKS[m] ? m : LEGACY_MARKS[m])) || null;
+
+const REPEAT_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/></svg>';
+const SUB_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M8 12l3 3 5-6"/></svg>';
+
+const state = { cards: [], items: [], rules: [] };
+const photoUrls = new Map(); // 写真ID → 縮小画像の表示用URL
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const byOrder = (a, b) => a.order - b.order;
+const today = () => ymd(new Date());
+const fmtMD = (s) => { const [, m, d] = s.split('-').map(Number); return `${m}/${d}`; };
+const fmtFull = (s) => `${s.replaceAll('-', '/')}（${WEEK[parseYmd(s).getDay()]}）`;
+const nextOrder = (arr) => (arr.length ? Math.max(...arr.map((x) => x.order)) + 1 : 0);
+const listCards = () => state.cards.filter((c) => c.type === 'list').sort(byOrder);
+const siblings = (it) => state.items.filter((i) => i.listId === it.listId && (i.parentId || null) === (it.parentId || null));
+const childrenOf = (listId, parentId) =>
+  state.items.filter((i) => i.listId === listId && (i.parentId || null) === parentId).sort(byOrder);
+const ruleOf = (it) => (it?.ruleId ? state.rules.find((r) => r.id === it.ruleId) : null);
+
+const lastList = {
+  get() { try { return localStorage.getItem('lastList'); } catch { return null; } },
+  set(id) { try { localStorage.setItem('lastList', id); } catch { /* 保存できなくても動作に影響なし */ } },
+};
+
+const board = $('#board');
+const photoInput = $('#photo-input');
+const restoreInput = $('#restore-input');
+
+// ---------- 起動 ----------
+async function init() {
+  [state.cards, state.items, state.rules] = await Promise.all(['cards', 'items', 'rules'].map((s) => db.getAll(s)));
+  await migrate();
+  if (!(await db.get('meta', 'seeded'))) await seed();
+  await runRules();
+  render();
+  scheduleMidnight();
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible') { await runRules(); render(); }
+  });
+  navigator.storage?.persist?.().catch(() => {});
+  if ('serviceWorker' in navigator && !['localhost', '127.0.0.1'].includes(location.hostname)) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+
+// 旧版のデータを新しい形にそろえる
+async function migrate() {
+  for (const it of state.items) {
+    const k = markKey(it.mark);
+    if (it.mark && k !== it.mark) { it.mark = k; await db.put('items', it); }
+  }
+  for (const r of state.rules) {
+    if (r.sched && r.subs && (r.mark == null || MARKS[r.mark])) continue;
+    if (!r.sched) {
+      const start = ymd(new Date(r.createdAt || Date.now()));
+      r.sched = normalizeSched({ ...r, start });
+      for (const k of ['kind', 'date', 'weekday', 'day', 'month']) delete r[k];
+    }
+    r.mark = markKey(r.mark);
+    r.subs = r.subs || [];
+    await db.put('rules', r);
+  }
+}
+
+async function seed() {
+  const defs = [['やること', COLORS[0]], ['買い物', COLORS[1]], ['仕事', COLORS[2]], ['ルーティン', COLORS[3]]];
+  for (const [i, [name, color]] of defs.entries()) {
+    const c = { id: uid(), type: 'list', name, color, order: i };
+    state.cards.push(c);
+    await db.put('cards', c);
+  }
+  await db.put('meta', { id: 'seeded', at: Date.now() });
+}
+
+// 日付が来た繰り返しの項目を追加する（サブタスクも一緒に）
+async function runRules() {
+  const t = today();
+  const lists = new Set(listCards().map((c) => c.id));
+  for (const { rule, due } of rulesToFire(state.rules, state.items, t)) {
+    if (!lists.has(rule.listId)) continue;
+    const it = await createItem({ listId: rule.listId, text: rule.text, mark: rule.mark, extra: { ruleId: rule.id, dueDate: due } });
+    for (const s of rule.subs || []) await createItem({ listId: rule.listId, parentId: it.id, text: s, extra: { ruleId: rule.id } });
+  }
+  for (const r of state.rules) {
+    if (!r.lastChecked || r.lastChecked < t) { r.lastChecked = t; await db.put('rules', r); }
+  }
+}
+
+function scheduleMidnight() {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 5);
+  setTimeout(async () => { await runRules(); render(); scheduleMidnight(); }, next - now);
+}
+
+// ---------- 描画 ----------
+function estimate(c) {
+  if (c.type === 'photo') return 220;
+  if (c.type === 'note') return 60 + Math.min(12, (c.body || '').split('\n').length) * 19;
+  return 48 + Math.max(1, state.items.filter((i) => i.listId === c.id).length) * 26;
+}
+
+function render() {
+  const cards = [...state.cards].sort(byOrder);
+  if (!cards.length) {
+    board.innerHTML = '<p class="empty-board">左上のボタンからリスト・メモ・写真を追加できます</p>';
+    return;
+  }
+  // 高さの低い列に順番に置いていく（左右に偏らないように）
+  const cols = [[], []];
+  const h = [0, 0];
+  for (const c of cards) {
+    const i = h[0] <= h[1] ? 0 : 1;
+    cols[i].push(c);
+    h[i] += estimate(c) + 10;
+  }
+  board.innerHTML = cols.map((col) => `<div class="col">${col.map(cardHTML).join('')}</div>`).join('');
+  board.querySelectorAll('img[data-photo]').forEach(loadThumb);
+}
+
+function cardHTML(c) {
+  if (c.type === 'list') {
+    const top = childrenOf(c.id, null);
+    const rows = top.map((it) => itemHTML(it, false) + childrenOf(c.id, it.id).map((ch) => itemHTML(ch, true)).join('')).join('');
+    return `<section class="card list" data-card="${c.id}" style="--c:${esc(c.color)}">
+      <div class="card-head">
+        <button class="card-title" data-act="card"><span class="dot"></span><span>${esc(c.name)}</span></button>
+        <button class="icon-btn" data-act="add-item" aria-label="${esc(c.name)}にタスクを追加">＋</button>
+      </div>
+      <ul class="items">${rows || '<li class="empty">まだ項目がありません</li>'}</ul>
+    </section>`;
+  }
+  if (c.type === 'note') {
+    return `<section class="card note" data-card="${c.id}" style="--c:${esc(c.color || 'transparent')}">
+      <button class="note-btn" data-act="card">${c.title ? `<strong>${esc(c.title)}</strong>` : ''}<p>${esc(c.body)}</p></button>
+    </section>`;
+  }
+  return `<section class="card photo" data-card="${c.id}">
+    <button class="photo-btn" data-act="card" aria-label="写真を開く"><img data-photo="${c.id}" alt="${esc(c.caption || '写真')}"></button>
+    ${c.caption ? `<div class="caption">${esc(c.caption)}</div>` : ''}
+  </section>`;
+}
+
+function itemHTML(it, sub) {
+  const mk = markKey(it.mark);
+  const meta = [
+    mk ? `<span class="mark-${mk}" title="${MARKS[mk].label}" aria-label="${MARKS[mk].label}">${MARKS[mk].sym}</span>` : '',
+    !sub && ruleOf(it) ? `<span class="rep" title="繰り返し">↻${it.dueDate ? fmtMD(it.dueDate) : ''}</span>` : '',
+  ].join('');
+  return `<li class="item${it.done ? ' done' : ''}${sub ? ' sub' : ''}" data-item="${it.id}">
+    <button class="check" data-act="toggle" role="checkbox" aria-checked="${it.done}" aria-label="${esc(it.text)}を完了"></button>
+    <button class="text" data-act="item">${esc(it.text)}</button>
+    <span class="meta">${meta}</span>
+  </li>`;
+}
+
+async function loadThumb(img) {
+  const id = img.dataset.photo;
+  if (!photoUrls.has(id)) {
+    const rec = await db.get('photos', id);
+    if (!rec) return;
+    photoUrls.set(id, URL.createObjectURL(rec.thumb));
+  }
+  img.src = photoUrls.get(id);
+}
+
+// ---------- ボードの操作 ----------
+board.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-act]');
+  if (!btn) return;
+  const card = state.cards.find((c) => c.id === btn.closest('[data-card]')?.dataset.card);
+  const item = state.items.find((i) => i.id === btn.closest('[data-item]')?.dataset.item);
+  switch (btn.dataset.act) {
+    case 'toggle':
+      item.done = !item.done;
+      item.doneAt = item.done ? Date.now() : null;
+      await db.put('items', item);
+      render();
+      break;
+    case 'item': taskSheet({ mode: 'item', item }); break;
+    case 'add-item': taskSheet({ mode: 'new', listId: card.id }); break;
+    case 'card':
+      if (card.type === 'list') listSheet(card);
+      else if (card.type === 'note') noteSheet(card);
+      else photoSheet(card);
+      break;
+  }
+});
+
+$('#btn-task').addEventListener('click', () => {
+  if (!listCards().length) { toast('先に左上のボタンからリストを作成してください'); return; }
+  taskSheet({ mode: 'new' });
+});
+$('#btn-new').addEventListener('click', () => listSheet(null));
+$('#btn-settings').addEventListener('click', settingsSheet);
+
+// ---------- 確認ダイアログ・お知らせ ----------
+function ask(message, buttons) {
+  return new Promise((resolve) => {
+    const ov = document.createElement('div');
+    ov.className = 'alert-ov';
+    ov.innerHTML = `<div class="alert" role="alertdialog" aria-modal="true" aria-label="${esc(message)}">
+      <p>${esc(message).replace(/\n/g, '<br>')}</p>
+      <div class="alert-btns">${buttons.map((b) => `<button class="btn ${b.style || ''}" data-k="${b.key}">${esc(b.label)}</button>`).join('')}</div>
+    </div>`;
+    document.body.appendChild(ov);
+    ov.addEventListener('click', (e) => {
+      const k = e.target.closest('[data-k]')?.dataset.k;
+      if (k || e.target === ov) { ov.remove(); resolve(k || null); }
+    });
+    $('.alert-btns button', ov).focus();
+  });
+}
+const confirmDanger = async (message, okLabel = '削除') =>
+  (await ask(message, [{ key: 'ok', label: okLabel, style: 'danger' }, { key: 'cancel', label: 'キャンセル' }])) === 'ok';
+
+function toast(message) {
+  document.querySelector('.toast')?.remove();
+  const t = document.createElement('div');
+  t.className = 'toast';
+  t.setAttribute('role', 'status');
+  t.textContent = message;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 2800);
+}
+
+// ---------- シート（下から出る画面） ----------
+// 入力欄の中身を並べた文字列（開いたときと比べて、編集したかどうかを判定する）
+const snapshot = (root) => [...root.querySelectorAll('[name]')]
+  .filter((el) => el.type !== 'file' && String(el.value).trim() !== '')
+  .map((el) => `${el.name}=${el.value}`).join('\n');
+
+function openSheet(title, html, setup) {
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  ov.innerHTML = `<div class="sheet" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="sheet-head"><h2>${esc(title)}</h2><button class="icon-btn" data-close aria-label="閉じる">✕</button></div>
+    <div class="sheet-body">${html}</div></div>`;
+  document.body.appendChild(ov);
+  document.body.classList.add('locked');
+  const body = $('.sheet-body', ov);
+  let initial = '';
+  const ctx = {
+    close() {
+      ov.remove();
+      if (!document.querySelector('.overlay')) document.body.classList.remove('locked');
+    },
+    isDirty: () => snapshot(body) !== initial,
+    // 空白や ✕ で閉じるとき：編集していたら確認する
+    async requestClose() {
+      if (ctx.isDirty()) {
+        const k = await ask('編集を破棄しますか？', [
+          { key: 'discard', label: '破棄', style: 'danger' },
+          { key: 'keep', label: '編集を続ける' },
+        ]);
+        if (k !== 'discard') return false;
+      }
+      ctx.close();
+      return true;
+    },
+    resetDirty() { initial = snapshot(body); },
+  };
+  ov.addEventListener('click', (e) => { if (e.target === ov) ctx.requestClose(); });
+  $('[data-close]', ov).addEventListener('click', () => ctx.requestClose());
+  setup?.(body, ctx);
+  initial = snapshot(body);
+  return ctx;
+}
+
+function markPicker(current) {
+  const cur = markKey(current) || '';
+  const opts = [['', 'なし'], ...Object.entries(MARKS).map(([k, v]) => [k, `<span class="mark-${k}">${v.sym}</span> ${v.label}`])];
+  return `<div class="field"><span>印</span><div class="seg" data-role="mark">${opts
+    .map(([k, l]) => `<button type="button" data-mark="${k}" class="${cur === k ? 'on' : ''}">${l}</button>`)
+    .join('')}</div><input type="hidden" name="mark" value="${cur}"></div>`;
+}
+function bindMarkPicker(root) {
+  const seg = $('[data-role=mark]', root);
+  const input = $('input[name=mark]', root);
+  seg.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mark]');
+    if (!b) return;
+    seg.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+    input.value = b.dataset.mark;
+  });
+}
+
+function colorPicker(current) {
+  return `<div class="field"><span>色</span><div class="swatches" data-role="color">
+    ${COLORS.map((c) => `<button type="button" class="swatch${c === current ? ' on' : ''}" style="--c:${c}" data-color="${c}" aria-label="色 ${c}"></button>`).join('')}
+    <label class="custom-color"><input type="color" value="${esc(current || COLORS[0])}" aria-label="自由に色を選ぶ">自由</label>
+    <input type="hidden" name="color" value="${esc(current || '')}">
+  </div></div>`;
+}
+function bindColorPicker(root) {
+  const box = $('[data-role=color]', root);
+  const custom = $('input[type=color]', box);
+  const hidden = $('input[name=color]', box);
+  const mark = (el) => box.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('on', s === el));
+  box.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-color]');
+    if (b) { hidden.value = b.dataset.color; mark(b); }
+  });
+  custom.addEventListener('input', () => { hidden.value = custom.value; mark(null); });
+}
+
+function moveButtons(prev = '← 前へ', next = '後へ →') {
+  return `<div class="row"><button type="button" class="btn" data-a="prev">${prev}</button><button type="button" class="btn" data-a="next">${next}</button></div>`;
+}
+
+// 並び順の入れ替え（隣と交換）
+async function swapOrder(arr, obj, dir, store) {
+  const sorted = [...arr].sort(byOrder);
+  const i = sorted.indexOf(obj);
+  const j = i + dir;
+  if (j < 0 || j >= sorted.length) return;
+  sorted.forEach((x, k) => { x.order = k; });
+  [sorted[i].order, sorted[j].order] = [sorted[j].order, sorted[i].order];
+  for (const x of sorted) await db.put(store, x);
+  render();
+}
+
+// 新規作成の種類切り替え（リスト／メモ／写真）
+function newTabs(active) {
+  return `<div class="seg tabs" data-role="tabs">${[['list', 'リスト'], ['note', 'メモ'], ['photo', '写真']]
+    .map(([k, l]) => `<button type="button" data-tab="${k}" class="${k === active ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+}
+function bindTabs(body, ctx, active) {
+  $('[data-role=tabs]', body).addEventListener('click', async (e) => {
+    const tab = e.target.closest('[data-tab]')?.dataset.tab;
+    if (!tab || tab === active) return;
+    if (ctx.isDirty() && !(await ctx.requestClose())) return;
+    ctx.close();
+    if (tab === 'photo') { photoInput.value = ''; photoInput.click(); }
+    if (tab === 'list') listSheet(null);
+    if (tab === 'note') noteSheet(null);
+  });
+}
+
+// ---------- リスト ----------
+function listSheet(card) {
+  const isNew = !card;
+  const color = card?.color || COLORS[listCards().length % COLORS.length];
+  openSheet(isNew ? '新規作成' : 'リストの編集', `<form class="stack">
+      ${isNew ? newTabs('list') : ''}
+      <input type="text" name="name" placeholder="リスト名（例：やること）" value="${esc(card?.name)}">
+      ${colorPicker(color)}
+      ${isNew ? '' : `${moveButtons()}
+        <button type="button" class="btn" data-a="clear">完了した項目を消す</button>`}
+      <button class="btn primary">${isNew ? 'リストを作成' : '保存'}</button>
+      ${isNew ? '' : '<button type="button" class="btn danger" data-a="del">このリストを削除</button>'}
+    </form>`, (body, ctx) => {
+    const f = $('form', body);
+    bindColorPicker(body);
+    if (isNew) { bindTabs(body, ctx, 'list'); f.name.focus(); }
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = f.name.value.trim();
+      if (!name) { f.name.focus(); return; }
+      const c = card || { id: uid(), type: 'list', order: nextOrder(state.cards) };
+      c.name = name;
+      c.color = f.color.value || color;
+      if (isNew) state.cards.push(c);
+      await db.put('cards', c);
+      ctx.close();
+      render();
+    });
+    f.addEventListener('click', async (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'prev' || a === 'next') await swapOrder(state.cards, card, a === 'prev' ? -1 : 1, 'cards');
+      if (a === 'clear') {
+        const done = state.items.filter((i) => i.listId === card.id && i.done);
+        if (!done.length) { toast('完了した項目はありません'); return; }
+        if (!(await confirmDanger(`完了した ${done.length} 件を消しますか？\n（サブタスクも一緒に消えます）`, '消す'))) return;
+        await deleteItems(done);
+        render();
+      }
+      if (a === 'del') {
+        const n = state.items.filter((i) => i.listId === card.id).length;
+        const rn = state.rules.filter((r) => r.listId === card.id).length;
+        if (!(await confirmDanger(`「${card.name}」を削除しますか？\n中の項目 ${n} 件${rn ? `と繰り返し ${rn} 件` : ''}も消えます。元に戻せません。`))) return;
+        await deleteItems(state.items.filter((i) => i.listId === card.id));
+        for (const r of state.rules.filter((r) => r.listId === card.id)) await db.del('rules', r.id);
+        state.rules = state.rules.filter((r) => r.listId !== card.id);
+        state.cards = state.cards.filter((c) => c !== card);
+        await db.del('cards', card.id);
+        ctx.close();
+        render();
+      }
+    });
+  });
+}
+
+// ---------- 項目 ----------
+async function createItem({ listId, parentId = null, text, mark = null, extra = {} }) {
+  const it = {
+    id: uid(), listId, parentId, text, mark: markKey(mark), done: false,
+    createdAt: Date.now(), order: nextOrder(childrenOf(listId, parentId)), ...extra,
+  };
+  state.items.push(it);
+  await db.put('items', it);
+  return it;
+}
+
+// 指定項目と、そのサブタスクを削除
+async function deleteItems(list) {
+  const ids = new Set(list.map((i) => i.id));
+  for (const i of state.items) if (i.parentId && ids.has(i.parentId)) ids.add(i.id);
+  for (const id of ids) await db.del('items', id);
+  state.items = state.items.filter((i) => !ids.has(i.id));
+}
+
+async function saveRule(rule) {
+  if (!state.rules.includes(rule)) state.rules.push(rule);
+  await db.put('rules', rule);
+}
+async function deleteRule(rule) {
+  state.rules = state.rules.filter((r) => r !== rule);
+  await db.del('rules', rule.id);
+  for (const it of state.items.filter((i) => i.ruleId === rule.id)) { it.ruleId = null; await db.put('items', it); }
+}
+
+const subRowHTML = (s = {}) => `<div class="subrow" data-sub-id="${esc(s.id || '')}">
+    <span class="subdot${s.done ? ' done' : ''}"></span>
+    <input type="text" name="sub" value="${esc(s.text || '')}" placeholder="サブタスク" enterkeyhint="next" autocomplete="off">
+    <button type="button" class="icon-btn" data-a="rm-sub" aria-label="このサブタスクを消す">✕</button>
+  </div>`;
+
+// タスクの作成・編集画面
+// mode: 'new'（新規）| 'item'（既存の項目）| 'rule'（設定から繰り返しを編集）
+function taskSheet({ mode, item = null, rule = null, listId = null, openRepeat = false, onChange = null }) {
+  const isChild = mode === 'item' && !!item.parentId;
+  const curRule = mode === 'rule' ? rule : ruleOf(item);
+  const lists = listCards();
+  const init = {
+    text: mode === 'rule' ? rule.text : item?.text || '',
+    listId: mode === 'rule' ? rule.listId : item?.listId
+      || (lists.some((l) => l.id === listId) ? listId : null)
+      || (lists.some((l) => l.id === lastList.get()) ? lastList.get() : lists[0]?.id),
+    mark: mode === 'rule' ? rule.mark : item?.mark,
+    subs: mode === 'rule' ? (rule.subs || []).map((text) => ({ text }))
+      : mode === 'item' && !isChild ? childrenOf(item.listId, item.id) : [],
+    sched: curRule?.sched || null,
+  };
+  const titles = { new: '新しいタスク', item: isChild ? 'サブタスクの編集' : 'タスクの編集', rule: '繰り返しの編集' };
+
+  openSheet(titles[mode], `<form class="stack">
+      <input type="text" name="text" class="task-title" placeholder="やることを入力" value="${esc(init.text)}" enterkeyhint="done" autocomplete="off">
+      ${isChild ? '' : `<div class="subs" data-role="subs">${init.subs.map(subRowHTML).join('')}</div>
+        <button type="button" class="add-sub" data-a="add-sub">${SUB_ICON}サブタスクを追加</button>`}
+      ${markPicker(init.mark)}
+      ${isChild ? '' : `<div class="opt-row">
+        <label class="field"><span>リスト</span><select name="list">${lists
+          .map((l) => `<option value="${l.id}"${l.id === init.listId ? ' selected' : ''}>${esc(l.name)}</option>`).join('')}</select></label>
+        <div class="field"><span>繰り返し</span>
+          <button type="button" class="repeat-btn" data-a="repeat">${REPEAT_ICON}<span data-role="repeat-label"></span><b class="chev">›</b></button>
+          <input type="hidden" name="sched" value="${esc(init.sched ? JSON.stringify(init.sched) : '')}">
+        </div>
+        <p class="hint" data-role="repeat-hint"></p>
+      </div>`}
+      <button class="btn primary">${mode === 'new' ? '追加' : '保存'}</button>
+      ${mode === 'item' ? moveButtons('↑ 上へ', '↓ 下へ') : ''}
+      ${mode === 'new' ? '' : `<button type="button" class="btn danger" data-a="del">${mode === 'rule' ? 'この繰り返しを削除' : '削除'}</button>`}
+    </form>`, (body, ctx) => {
+    const f = $('form', body);
+    bindMarkPicker(body);
+    const subs = $('[data-role=subs]', body);
+    const getSched = () => (f.sched?.value ? JSON.parse(f.sched.value) : null);
+
+    const drawRepeat = () => {
+      if (!f.sched) return;
+      const sc = getSched();
+      $('[data-role=repeat-label]', body).textContent = describeSched(sc);
+      $('.repeat-btn', body).classList.toggle('on', !!sc);
+      let hint = '';
+      if (sc) {
+        const from = mode === 'item' ? addDays(today(), 1) : today();
+        const n = nextOccurrence(sc, from < sc.start ? sc.start : from);
+        hint = n ? `${mode === 'item' ? '次回' : '最初に追加される日'}：${fmtFull(n)}` : 'この先、追加される日はありません';
+      }
+      $('[data-role=repeat-hint]', body).textContent = hint;
+    };
+    drawRepeat();
+
+    const addSub = (after) => {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = subRowHTML();
+      const row = tmp.firstElementChild;
+      if (after) after.after(row); else subs.appendChild(row);
+      $('input', row).focus();
+    };
+
+    body.addEventListener('keydown', (e) => {
+      // サブタスク欄で改行（次へ）を押すと、下に新しいサブタスク欄を作る
+      if (e.key === 'Enter' && e.target.name === 'sub' && !e.isComposing) {
+        e.preventDefault();
+        addSub(e.target.closest('.subrow'));
+      }
+    });
+
+    f.addEventListener('click', async (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'add-sub') addSub(null);
+      if (a === 'rm-sub') e.target.closest('.subrow').remove();
+      if (a === 'repeat') {
+        repeatSheet(getSched(), (sc) => { f.sched.value = sc ? JSON.stringify(sc) : ''; drawRepeat(); });
+      }
+      if (a === 'prev' || a === 'next') await swapOrder(siblings(item), item, a === 'prev' ? -1 : 1, 'items');
+      if (a === 'del') await onDelete();
+    });
+
+    async function onDelete() {
+      if (mode === 'rule') {
+        if (!(await confirmDanger('この繰り返しを削除しますか？\n（すでに追加された項目は残ります）'))) return;
+        await deleteRule(rule);
+      } else if (curRule) {
+        const k = await ask(`「${item.text}」を削除します。\n繰り返し（${describeSched(curRule.sched)}）はどうしますか？`, [
+          { key: 'only', label: 'この回だけ削除（繰り返しは続ける）', style: 'danger' },
+          { key: 'all', label: '繰り返しも削除', style: 'danger' },
+          { key: 'cancel', label: 'キャンセル' },
+        ]);
+        if (k !== 'only' && k !== 'all') return;
+        if (k === 'all') await deleteRule(curRule);
+        await deleteItems([item]);
+      } else {
+        const kids = state.items.filter((i) => i.parentId === item.id).length;
+        if (!(await confirmDanger(kids ? `サブタスク ${kids} 件も一緒に削除されます。` : `「${item.text}」を削除しますか？`))) return;
+        await deleteItems([item]);
+      }
+      ctx.close();
+      render();
+      onChange?.();
+    }
+
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const text = f.text.value.trim();
+      if (!text) { f.text.focus(); toast('やることを入力してください'); return; }
+      const mark = f.mark.value || null;
+      const newListId = f.list?.value || item?.listId;
+      const rows = [...body.querySelectorAll('.subrow')]
+        .map((r) => ({ id: r.dataset.subId || null, text: $('input', r).value.trim() }))
+        .filter((s) => s.text);
+      const sched = isChild ? null : getSched();
+      if (newListId) lastList.set(newListId);
+      const template = { text, listId: newListId, mark, subs: rows.map((s) => s.text) };
+
+      if (mode === 'new') {
+        if (sched) {
+          // 繰り返しは「その日になったら追加」。開始日が今日で該当すれば、すぐ追加される
+          const r = { id: uid(), createdAt: Date.now(), ...template, sched, lastChecked: addDays(today(), -1) };
+          await saveRule(r);
+          await runRules();
+          if (!state.items.some((i) => i.ruleId === r.id)) {
+            const n = nextOccurrence(sched, today());
+            toast(n ? `${fmtMD(n)} にリストへ追加されます` : '繰り返しを保存しました');
+          }
+        } else {
+          const it = await createItem({ listId: newListId, text, mark });
+          for (const s of rows) await createItem({ listId: newListId, parentId: it.id, text: s.text });
+        }
+      } else if (mode === 'rule') {
+        if (!sched) {
+          if (!(await confirmDanger('繰り返しをやめますか？\n（この設定は削除され、すでに追加された項目は残ります）', 'やめる'))) return;
+          await deleteRule(rule);
+        } else {
+          const changed = !sameSched(rule.sched, sched) || rule.sched.start !== sched.start;
+          Object.assign(rule, template, { sched });
+          if (changed) rule.lastChecked = addDays(today(), -1);
+          await saveRule(rule);
+          await runRules();
+        }
+      } else {
+        await updateItem(item, { text, mark, listId: newListId, rows, isChild });
+        if (!isChild) {
+          if (curRule && !sched) {
+            await deleteRule(curRule);
+          } else if (curRule) {
+            Object.assign(curRule, template, { sched });
+            await saveRule(curRule);
+          } else if (sched) {
+            // 今あるこの項目を「今回分」として、次の該当日から追加していく
+            const r = { id: uid(), createdAt: Date.now(), ...template, sched, lastChecked: today() };
+            await saveRule(r);
+            item.ruleId = r.id;
+            item.dueDate = today();
+            await db.put('items', item);
+          }
+        }
+      }
+      ctx.close();
+      render();
+      onChange?.();
+    });
+
+    if (mode === 'new') f.text.focus();
+    if (openRepeat) setTimeout(() => $('.repeat-btn', body)?.click(), 0);
+  });
+}
+
+async function updateItem(item, { text, mark, listId, rows, isChild }) {
+  item.text = text;
+  item.mark = mark;
+  if (!isChild) {
+    if (listId && listId !== item.listId) {
+      item.listId = listId;
+      item.order = nextOrder(childrenOf(listId, null));
+      for (const ch of state.items.filter((i) => i.parentId === item.id)) { ch.listId = listId; await db.put('items', ch); }
+    }
+    // サブタスクを画面の内容に合わせる（変更・追加・削除）
+    const existing = state.items.filter((i) => i.parentId === item.id);
+    const keep = new Set();
+    let order = 0;
+    for (const r of rows) {
+      const ch = r.id && existing.find((x) => x.id === r.id);
+      if (ch) {
+        ch.text = r.text;
+        ch.order = order++;
+        keep.add(ch.id);
+        await db.put('items', ch);
+      } else {
+        const n = await createItem({ listId: item.listId, parentId: item.id, text: r.text });
+        n.order = order++;
+        keep.add(n.id);
+        await db.put('items', n);
+      }
+    }
+    await deleteItems(existing.filter((x) => !keep.has(x.id)));
+  }
+  await db.put('items', item);
+}
+
+// ---------- 繰り返しの設定画面（Googleカレンダー風） ----------
+function repeatSheet(current, onDone) {
+  const start0 = current?.start || today();
+  const opt = (v, label, cur) => `<option value="${v}"${String(cur) === String(v) ? ' selected' : ''}>${label}</option>`;
+  const range = (a, b, fmt) => Array.from({ length: b - a + 1 }, (_, i) => a + i).map(fmt).join('');
+  const c = current ? normalizeSched(current) : null;
+  const d0 = parseYmd(start0);
+
+  openSheet('繰り返し', `<form class="stack">
+      <label class="field"><span>開始日（この日から数えます）</span><input type="date" name="start" value="${start0}"></label>
+      <div class="radio-list" data-role="presets"></div>
+      <input type="hidden" name="choice" value="">
+      <div class="custom" data-role="custom" hidden>
+        <div class="inline"><input type="number" name="interval" min="1" max="99" value="${c?.interval || 1}" inputmode="numeric" aria-label="間隔">
+          <select name="freq">${opt('daily', '日ごと', c?.freq)}${opt('weekly', '週ごと', c?.freq || 'weekly')}${opt('monthly', 'か月ごと', c?.freq)}${opt('yearly', '年ごと', c?.freq)}</select></div>
+        <div data-part="weekly"><div class="weekdays" data-role="weekdays">${WEEK.map((w, i) => `<button type="button" data-wd="${i}">${w}</button>`).join('')}</div>
+          <input type="hidden" name="weekdays" value="${esc((c?.weekdays || [d0.getDay()]).join(','))}"></div>
+        <div data-part="monthly" class="stack">
+          <select name="monthMode">${opt('day', '日付で指定', c?.monthMode || 'day')}${opt('nth', '第◯曜日で指定', c?.monthMode)}${opt('last', '月末', c?.monthMode)}</select>
+          <select name="mday" data-mode="day">${range(1, 31, (i) => opt(i, `${i}日`, c?.monthMode === 'day' ? c.day : d0.getDate()))}</select>
+          <div class="row" data-mode="nth"><select name="nth">${[1, 2, 3, 4, 5, -1].map((n) => opt(n, n === -1 ? '最終' : `第${n}`, c?.monthMode === 'nth' ? c.nth : Math.min(4, Math.ceil(d0.getDate() / 7)))).join('')}</select>
+            <select name="nweekday">${WEEK.map((w, i) => opt(i, `${w}曜日`, c?.monthMode === 'nth' ? c.weekday : d0.getDay())).join('')}</select></div>
+        </div>
+        <div data-part="yearly" class="row"><select name="ymonth">${range(1, 12, (i) => opt(i, `${i}月`, c?.freq === 'yearly' ? c.month : d0.getMonth() + 1))}</select>
+          <select name="yday">${range(1, 31, (i) => opt(i, `${i}日`, c?.freq === 'yearly' ? c.day : d0.getDate()))}</select></div>
+      </div>
+      <p class="hint" data-role="next"></p>
+      <button class="btn primary">決定</button>
+    </form>`, (body, ctx) => {
+    const f = $('form', body);
+    const custom = $('[data-role=custom]', body);
+    const presetsBox = $('[data-role=presets]', body);
+    let presets = [];
+
+    const customSched = () => {
+      const s = { freq: f.freq.value, interval: Math.max(1, Math.min(99, Number(f.interval.value) || 1)), start: f.start.value };
+      if (s.freq === 'weekly') {
+        s.weekdays = f.weekdays.value ? f.weekdays.value.split(',').map(Number) : [];
+      } else if (s.freq === 'monthly') {
+        s.monthMode = f.monthMode.value;
+        if (s.monthMode === 'day') s.day = Number(f.mday.value);
+        if (s.monthMode === 'nth') { s.nth = Number(f.nth.value); s.weekday = Number(f.nweekday.value); }
+      } else if (s.freq === 'yearly') {
+        s.month = Number(f.ymonth.value);
+        s.day = Number(f.yday.value);
+      }
+      return s;
+    };
+    const currentSched = () => {
+      const ch = f.choice.value;
+      if (ch === 'none') return null;
+      if (ch === 'once') return { freq: 'once', interval: 1, start: f.start.value };
+      if (ch === 'custom') return customSched();
+      return presets.find((p) => p.key === ch)?.sched || null;
+    };
+
+    const drawPresets = () => {
+      presets = presetsFor(f.start.value || today());
+      const items = [['none', '繰り返さない'], ['once', `${f.start.value ? fmtMD(f.start.value) : '開始日'} に1回だけ追加`],
+        ...presets.map((p) => [p.key, p.label]), ['custom', 'カスタム…']];
+      if (!items.some(([k]) => k === f.choice.value)) f.choice.value = 'custom';
+      presetsBox.innerHTML = items.map(([k, l]) => `<button type="button" data-choice="${k}" class="${f.choice.value === k ? 'on' : ''}">${esc(l)}</button>`).join('');
+    };
+    const drawCustom = () => {
+      custom.hidden = f.choice.value !== 'custom';
+      const freq = f.freq.value;
+      custom.querySelectorAll('[data-part]').forEach((p) => { p.hidden = p.dataset.part !== freq; });
+      custom.querySelectorAll('[data-mode]').forEach((p) => { p.hidden = p.dataset.mode !== f.monthMode.value; });
+      const wds = f.weekdays.value.split(',');
+      custom.querySelectorAll('[data-wd]').forEach((b) => b.classList.toggle('on', wds.includes(b.dataset.wd)));
+    };
+    const drawNext = () => {
+      const sc = currentSched();
+      let msg = '繰り返しません';
+      if (sc) {
+        if (sc.freq === 'weekly' && !sc.weekdays.length) msg = '曜日を1つ以上選んでください';
+        else {
+          const n = nextOccurrence(sc, f.start.value < today() ? today() : f.start.value);
+          msg = n ? `次に追加される日：${fmtFull(n)}（${describeSched(sc)}）` : 'この先、追加される日はありません';
+        }
+      }
+      $('[data-role=next]', body).textContent = msg;
+    };
+    const redraw = () => { drawPresets(); drawCustom(); drawNext(); };
+
+    // 開いたときの選択状態
+    if (!c) f.choice.value = 'none';
+    else if (c.freq === 'once') f.choice.value = 'once';
+    else {
+      const hit = presetsFor(start0).find((p) => sameSched(p.sched, c));
+      f.choice.value = hit ? hit.key : 'custom';
+    }
+    redraw();
+
+    presetsBox.addEventListener('click', (e) => {
+      const k = e.target.closest('[data-choice]')?.dataset.choice;
+      if (!k) return;
+      f.choice.value = k;
+      redraw();
+    });
+    $('[data-role=weekdays]', body).addEventListener('click', (e) => {
+      const b = e.target.closest('[data-wd]');
+      if (!b) return;
+      const set = new Set(f.weekdays.value ? f.weekdays.value.split(',') : []);
+      if (set.has(b.dataset.wd)) set.delete(b.dataset.wd); else set.add(b.dataset.wd);
+      f.weekdays.value = [...set].sort().join(',');
+      drawCustom();
+      drawNext();
+    });
+    f.addEventListener('change', redraw);
+    f.addEventListener('input', (e) => { if (e.target.name === 'interval') drawNext(); });
+
+    f.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!f.start.value) { toast('開始日を選んでください'); return; }
+      const sc = currentSched();
+      if (sc?.freq === 'weekly' && !sc.weekdays.length) { toast('曜日を1つ以上選んでください'); return; }
+      onDone(sc);
+      ctx.close();
+    });
+  });
+}
+
+// ---------- メモ ----------
+function noteSheet(card) {
+  const isNew = !card;
+  openSheet(isNew ? '新規作成' : 'メモの編集', `<form class="stack">
+      ${isNew ? newTabs('note') : ''}
+      <input type="text" name="title" placeholder="タイトル（なくてもOK）" value="${esc(card?.title)}">
+      <textarea name="body" rows="8" placeholder="自由に書けます">${esc(card?.body)}</textarea>
+      ${colorPicker(card?.color || '')}
+      ${isNew ? '' : moveButtons()}
+      <button class="btn primary">${isNew ? 'メモを作成' : '保存'}</button>
+      ${isNew ? '' : '<button type="button" class="btn danger" data-a="del">このメモを削除</button>'}
+    </form>`, (body, ctx) => {
+    const f = $('form', body);
+    bindColorPicker(body);
+    if (isNew) { bindTabs(body, ctx, 'note'); f.body.focus(); }
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const title = f.title.value.trim();
+      const text = f.body.value.trim();
+      if (!title && !text) { f.body.focus(); return; }
+      const c = card || { id: uid(), type: 'note', order: nextOrder(state.cards) };
+      Object.assign(c, { title, body: text, color: f.color.value || '' });
+      if (isNew) state.cards.push(c);
+      await db.put('cards', c);
+      ctx.close();
+      render();
+    });
+    f.addEventListener('click', async (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'prev' || a === 'next') await swapOrder(state.cards, card, a === 'prev' ? -1 : 1, 'cards');
+      if (a === 'del' && (await confirmDanger('このメモを削除しますか？元に戻せません。'))) {
+        state.cards = state.cards.filter((c) => c !== card);
+        await db.del('cards', card.id);
+        ctx.close();
+        render();
+      }
+    });
+  });
+}
+
+// ---------- 写真 ----------
+// 画像を縮小してJPEGにする（保存容量と表示の重さを抑えるため）
+async function resizeImage(file, maxSide, quality) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('この画像は読み込めませんでした'));
+      i.src = url;
+    });
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.round(img.naturalWidth * scale);
+    const h = Math.round(img.naturalHeight * scale);
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+    return await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+photoInput.addEventListener('change', async () => {
+  const files = [...photoInput.files];
+  let failed = 0;
+  for (const file of files) {
+    try {
+      const [full, thumb] = await Promise.all([resizeImage(file, 2000, 0.85), resizeImage(file, 700, 0.8)]);
+      const c = { id: uid(), type: 'photo', caption: '', order: nextOrder(state.cards) };
+      await db.put('photos', { id: c.id, full, thumb });
+      state.cards.push(c);
+      await db.put('cards', c);
+    } catch {
+      failed++;
+    }
+  }
+  render();
+  window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+  if (failed) toast(`${failed} 枚の写真を読み込めませんでした`);
+});
+
+function photoSheet(card) {
+  let fullUrl;
+  const ctx = openSheet('写真', `<form class="stack">
+      <img class="full-photo" alt="${esc(card.caption || '写真')}">
+      <textarea name="caption" rows="2" placeholder="ひとこと（なくてもOK）">${esc(card.caption)}</textarea>
+      ${moveButtons()}
+      <button class="btn primary">保存</button>
+      <button type="button" class="btn danger" data-a="del">この写真を削除</button>
+    </form>`, (body, ctx) => {
+    const f = $('form', body);
+    const close = ctx.close;
+    ctx.close = () => { if (fullUrl) URL.revokeObjectURL(fullUrl); close(); };
+    db.get('photos', card.id).then((rec) => {
+      if (!rec || !body.isConnected) return;
+      fullUrl = URL.createObjectURL(rec.full);
+      $('.full-photo', body).src = fullUrl;
+    });
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      card.caption = f.caption.value.trim();
+      await db.put('cards', card);
+      ctx.close();
+      render();
+    });
+    f.addEventListener('click', async (e) => {
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'prev' || a === 'next') await swapOrder(state.cards, card, a === 'prev' ? -1 : 1, 'cards');
+      if (a === 'del' && (await confirmDanger('この写真を削除しますか？元に戻せません。'))) {
+        state.cards = state.cards.filter((c) => c !== card);
+        await db.del('cards', card.id);
+        await db.del('photos', card.id);
+        if (photoUrls.has(card.id)) { URL.revokeObjectURL(photoUrls.get(card.id)); photoUrls.delete(card.id); }
+        ctx.close();
+        render();
+      }
+    });
+  });
+  return ctx;
+}
+
+// ---------- 設定（繰り返し一覧・バックアップ） ----------
+function settingsSheet() {
+  openSheet('設定', `<div class="stack">
+      <p class="section-title">繰り返し（日付が来たら自動で追加）</p>
+      <ul class="rule-list" data-role="rules"></ul>
+      <button class="btn" data-a="new-rule">＋ 繰り返しタスクを追加</button>
+      <p class="section-title">バックアップ</p>
+      <p class="hint">データはこのiPhoneの中だけに保存されています。機種変更や万一に備えて、ときどき書き出してください（ファイルアプリに保存できます）。</p>
+      <button class="btn" data-a="export">バックアップを作成</button>
+      <button class="btn" data-a="import">バックアップから復元</button>
+      <p class="hint" data-role="usage"></p>
+    </div>`, (body) => {
+    const drawRules = () => {
+      const ul = $('[data-role=rules]', body);
+      const rules = [...state.rules].sort((a, b) => a.createdAt - b.createdAt);
+      ul.innerHTML = rules.length ? rules.map((r) => {
+        const list = state.cards.find((c) => c.id === r.listId);
+        const next = nextOccurrence(r.sched, addDays(today(), 1));
+        return `<li><button data-rule="${r.id}">${esc(r.text)}<small>${esc(describeSched(r.sched))} → ${esc(list?.name || '（リストなし）')}${next ? `・次回 ${fmtMD(next)}` : '・終了'}</small></button></li>`;
+      }).join('') : '<li class="hint">まだありません。タスクの「繰り返し」から設定できます。</li>';
+    };
+    drawRules();
+    body.addEventListener('click', (e) => {
+      const ruleId = e.target.closest('[data-rule]')?.dataset.rule;
+      if (ruleId) taskSheet({ mode: 'rule', rule: state.rules.find((r) => r.id === ruleId), onChange: drawRules });
+      const a = e.target.closest('[data-a]')?.dataset.a;
+      if (a === 'new-rule') {
+        if (!listCards().length) { toast('先にリストを作成してください'); return; }
+        taskSheet({ mode: 'new', openRepeat: true, onChange: drawRules });
+      }
+      if (a === 'export') exportBackup(e.target.closest('button'));
+      if (a === 'import') { restoreInput.value = ''; restoreInput.click(); }
+    });
+    navigator.storage?.estimate?.().then(({ usage }) => {
+      if (usage != null) $('[data-role=usage]', body).textContent = `使用中の保存容量：約 ${(usage / 1024 / 1024).toFixed(1)} MB`;
+    });
+  });
+}
+
+// ---------- バックアップ ----------
+const blobToDataUrl = (blob) => new Promise((resolve, reject) => {
+  const fr = new FileReader();
+  fr.onload = () => resolve(fr.result);
+  fr.onerror = () => reject(fr.error);
+  fr.readAsDataURL(blob);
+});
+
+async function exportBackup(button) {
+  button.disabled = true;
+  button.textContent = '作成中…';
+  try {
+    const photos = [];
+    for (const p of await db.getAll('photos')) {
+      photos.push({ id: p.id, full: await blobToDataUrl(p.full), thumb: await blobToDataUrl(p.thumb) });
+    }
+    const data = {
+      app: 'photo-todo', version: 2, exportedAt: new Date().toISOString(),
+      cards: state.cards, items: state.items, rules: state.rules, photos,
+    };
+    const name = `todo-backup-${today()}.json`;
+    const file = new File([JSON.stringify(data)], name, { type: 'application/json' });
+    // 共有（保存）はタップ直後でないと動かないため、作成後にもう一度押してもらう
+    button.disabled = false;
+    button.textContent = `「${name}」を保存する`;
+    button.dataset.a = '';
+    button.onclick = async () => {
+      if (navigator.canShare?.({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: name }); } catch { /* キャンセル */ }
+      } else {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(file);
+        a.download = name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      }
+    };
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = 'バックアップを作成';
+    toast('バックアップの作成に失敗しました：' + err.message);
+  }
+}
+
+restoreInput.addEventListener('change', async () => {
+  const file = restoreInput.files[0];
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (data.app !== 'photo-todo' || !Array.isArray(data.cards) || !Array.isArray(data.items)) {
+      throw new Error('このアプリのバックアップファイルではありません');
+    }
+    if (!(await confirmDanger(`${data.exportedAt?.slice(0, 10) || ''} のバックアップで復元します。\n今のデータはすべて置き換わります。`, '復元する'))) return;
+    const photos = [];
+    for (const p of data.photos || []) {
+      photos.push({ id: p.id, full: await (await fetch(p.full)).blob(), thumb: await (await fetch(p.thumb)).blob() });
+    }
+    await db.replaceAll({
+      cards: data.cards, items: data.items, rules: data.rules || [], photos,
+      meta: [{ id: 'seeded', at: Date.now() }],
+    });
+    location.reload();
+  } catch (err) {
+    toast('復元できませんでした：' + err.message);
+  }
+});
+
+init().catch((err) => {
+  board.innerHTML = `<p class="empty-board">起動できませんでした：${esc(err.message)}<br>プライベートブラウズでは保存できない場合があります。</p>`;
+});
