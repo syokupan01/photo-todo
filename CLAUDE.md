@@ -49,7 +49,7 @@
 | `app.js` | 画面の動き全部（ボード描画、各シート、写真、繰り返し、設定、バックアップ） |
 | `db.js` | IndexedDB の薄いラッパー（stores: cards, items, rules, photos, meta, history。DB_VERSION 2） |
 | `recur.js` | 繰り返しの日付計算（画面に依存しない純粋関数） |
-| `sw.js` | オフライン対応（Service Worker）。**ファイルを変えたら `CACHE` の番号を上げる**（現在 v8） |
+| `sw.js` | オフライン対応（Service Worker）。**ファイルを変えたら `CACHE` の番号と、`app.js` の `APP_VERSION` を同じ番号に上げる**（現在 v9。設定画面の下に「アプリの版」として表示）。GitHub Pages は10分キャッシュ（max-age=600）なので、sw.js は `cache: reload / no-cache` で取り、電波があれば常に最新を使う（ネット優先、4秒で保存済みに切替）。アプリを前に出すたびに更新を確認し、切り替わったら自動で読み込み直す（`setupUpdates()`） |
 | `manifest.webmanifest`, `icons/` | ホーム画面用の名前とアイコン |
 | `tests/recur.test.mjs` | 繰り返し計算のテスト（13件） |
 

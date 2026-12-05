@@ -4,6 +4,7 @@ import {
 } from './recur.js';
 
 // ---------- 定数・小道具 ----------
+const APP_VERSION = 'v9'; // sw.js の CACHE と同じ番号にする（設定画面のいちばん下に表示）
 const COLORS = ['#2f6fed', '#22a559', '#c43bd6', '#e8892b', '#e5484d', '#0fa3b1', '#8a5cf6', '#7c6f64'];
 // 印（選択肢に並ぶ順）
 const MARKS = {
@@ -134,9 +135,32 @@ async function init() {
     if (document.visibilityState === 'visible') { await dailyUpkeep(); render(); await checkBackupNotice(); }
   });
   navigator.storage?.persist?.().catch(() => {});
-  if ('serviceWorker' in navigator && !['localhost', '127.0.0.1'].includes(location.hostname)) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
-  }
+  setupUpdates();
+}
+
+// ---------- アプリの更新 ----------
+// 新しい版を公開したら、アプリを開いた（前に出した）ときに確かめて、新しい版に切り替える
+async function setupUpdates() {
+  if (!('serviceWorker' in navigator) || ['localhost', '127.0.0.1'].includes(location.hostname)) return;
+  const hadController = !!navigator.serviceWorker.controller;
+  let reg;
+  try { reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }); } catch { return; }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') reg.update().catch(() => {});
+  });
+  // 新しい版に切り替わったら読み込み直す（編集中の画面が開いていたら、次に前に出したとき）
+  let reloaded = false;
+  const reloadSoon = () => {
+    if (reloaded) return;
+    if (!document.querySelector('.overlay')) { reloaded = true; location.reload(); return; }
+    document.addEventListener('visibilitychange', function once() {
+      if (document.visibilityState === 'visible' && !document.querySelector('.overlay')) {
+        document.removeEventListener('visibilitychange', once);
+        reloaded = true; location.reload();
+      }
+    });
+  };
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) reloadSoon(); });
 }
 
 // 旧版のデータを新しい形にそろえる
@@ -1317,6 +1341,7 @@ function settingsSheet() {
       <button class="btn" data-a="export">バックアップを作成</button>
       <button class="btn" data-a="import">バックアップから復元</button>
       <p class="hint" data-role="usage"></p>
+      <p class="hint version">アプリの版：${APP_VERSION}</p>
     </div>`, (body) => {
     const drawRules = () => {
       const ul = $('[data-role=rules]', body);
